@@ -8,7 +8,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Registry::{
@@ -19,6 +19,7 @@ use windows_sys::Win32::System::RestartManager::{
     RM_PROCESS_INFO,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
@@ -95,32 +96,56 @@ pub fn bring_to_front(hwnd: isize) {
     }
 }
 
-pub fn set_clipboard(owner: isize, text: &str) -> bool {
-    let data = wide(text);
-    let bytes = data.len() * 2;
+/// Puts a secret on the clipboard, asking Windows to keep it out of the
+/// clipboard history (Win+V), cloud sync and clipboard-monitoring programs.
+pub fn set_secret_clipboard(owner: isize, text: &str) -> bool {
+    let data = zeroize::Zeroizing::new(wide(text));
+    let text_bytes: Vec<u8> = data.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let text_bytes = zeroize::Zeroizing::new(text_bytes);
     // SAFETY: the clipboard takes ownership of the global memory on success.
     unsafe {
         if OpenClipboard(owner as HWND) == 0 {
             return false;
         }
         EmptyClipboard();
-        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        let mut ok = false;
-        if !memory.is_null() {
-            let target = GlobalLock(memory);
-            if !target.is_null() {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr().cast::<u8>(),
-                    target.cast::<u8>(),
-                    bytes,
-                );
-                GlobalUnlock(memory);
-                ok = !SetClipboardData(CF_UNICODETEXT, memory).is_null();
-            }
+        // The markers go first, so that they are there when the text is. Each
+        // holds a DWORD 0 ("no"); for the first one only its presence counts.
+        let mut ok = true;
+        for marker in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ] {
+            let format = RegisterClipboardFormatW(wide(marker).as_ptr());
+            ok &= format != 0 && put_on_clipboard(format, &0u32.to_le_bytes());
         }
+        // Without the markers the secret would be remembered: do not copy it.
+        ok = ok && put_on_clipboard(CF_UNICODETEXT, &text_bytes);
         CloseClipboard();
         ok
     }
+}
+
+/// # Safety
+/// The clipboard must be open and owned by the caller, and `bytes` must be
+/// valid data for `format`.
+unsafe fn put_on_clipboard(format: u32, bytes: &[u8]) -> bool {
+    let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if memory.is_null() {
+        return false;
+    }
+    let target = GlobalLock(memory);
+    if target.is_null() {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), target.cast::<u8>(), bytes.len());
+    GlobalUnlock(memory);
+    !SetClipboardData(format, memory).is_null()
+}
+
+pub fn caps_lock_on() -> bool {
+    // SAFETY: plain key-state query.
+    unsafe { GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0 }
 }
 
 /// True if no drive uses `letter` (like `"V:"`).
@@ -139,7 +164,10 @@ pub fn drive_letter_free(letter: &str) -> bool {
 /// Keeps the first instance's mutex for the life of the process. Returns
 /// false if another instance already holds it.
 pub fn claim_single_instance() -> bool {
-    let name = wide("Local\\FileLocker.Instance");
+    let name = wide(&format!(
+        "Local\\FileLocker.Instance{}",
+        crate::settings::instance_suffix()
+    ));
     // SAFETY: the handle is intentionally leaked; it lives as long as the process.
     unsafe {
         let handle = CreateMutexW(null(), 1, name.as_ptr());

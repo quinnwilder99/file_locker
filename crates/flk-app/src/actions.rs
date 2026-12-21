@@ -1,13 +1,39 @@
 //! Locking with the user in the loop, shared by the tray and the windows.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::app::{App, LockResult};
 use crate::system::{apps_using, message_box, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
 
+/// [`lock_interactive`] on its own thread: waiting for open files to settle
+/// takes up to two seconds, which would freeze the caller's windows.
+pub fn lock_in_background(app: Arc<App>, path: PathBuf, owner: isize) {
+    std::thread::spawn(move || {
+        app.while_busy(&path, || lock_interactive(&app, &path, owner));
+    });
+}
+
+/// [`lock_all_interactive`] on its own thread, then `then` if everything is
+/// locked. Does nothing while an earlier call is still at it.
+pub fn lock_all_in_background(app: Arc<App>, owner: isize, then: impl FnOnce() + Send + 'static) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let locked = lock_all_interactive(&app, owner);
+        RUNNING.store(false, Ordering::SeqCst);
+        if locked {
+            then();
+        }
+    });
+}
+
 /// Locks a vault. If files on it are open, says which (and which apps hold
 /// them) and asks first. Returns true if the vault ends up locked.
-pub fn lock_interactive(app: &App, path: &Path, owner: isize) -> bool {
+fn lock_interactive(app: &App, path: &Path, owner: isize) -> bool {
     match app.lock(path, false) {
         LockResult::Locked | LockResult::NotUnlocked => true,
         LockResult::FilesOpen(files) => {
@@ -23,7 +49,7 @@ pub fn lock_interactive(app: &App, path: &Path, owner: isize) -> bool {
 
 /// Locks every vault, asking first if files are open. Returns true if all
 /// vaults end up locked.
-pub fn lock_all_interactive(app: &App, owner: isize) -> bool {
+fn lock_all_interactive(app: &App, owner: isize) -> bool {
     match app.lock_all(false) {
         Ok(_) => true,
         Err(files) => {

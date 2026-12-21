@@ -42,6 +42,7 @@ holding the vault is unplugged. File Locker shows a notification when it locks s
 **Move files into a vault.** Right-click files or folders in Explorer and choose
 *Move into vault…* (on Windows 11, it is under *Show more options*). File Locker copies them
 into the vault, checks every copy against the original, and only then deletes the originals.
+Files that change during the move are kept.
 
 **Forgot your password?** Choose *Unlock*, then *Forgot password?*, enter your recovery key
 and a new password.
@@ -81,6 +82,9 @@ WinFsp stays installed (other programs may use it) and can be removed separately
   unlocked drive. Windows Security > Virus & threat protection > Manage settings > Exclusions.
 - **"Files are still open" right after saving**: Windows sometimes needs a moment to finish
   with a file. Wait a few seconds and lock again.
+- **Your vault list is empty after a crash**: if the settings file was damaged, File Locker keeps
+  it as `%APPDATA%\File Locker\settings.damaged.json`. Your vaults are not affected; add them
+  back with *Add existing…*.
 - A log is kept in `%LOCALAPPDATA%\File Locker\FileLocker.log` (no passwords or file
   contents are ever written to it).
 
@@ -114,4 +118,5 @@ powershell -File scripts\build-installer.ps1             # dist\FileLocker-Setup
 ```
 
 The GUI tests drive the real app through UI Automation, using a separate settings folder
-under `%TEMP%`; they briefly show windows on screen.
+under `%TEMP%` and never touching a File Locker you have running; they briefly show windows on
+screen and use the mouse for the tray menu.

@@ -29,7 +29,7 @@ function Texts($root) {
   @($root.FindAll($TS::Descendants, $cond) | ForEach-Object { $_.Current.Name })
 }
 function Send-ShellMessage([uint32]$msg, [int64]$w, [int64]$l = 0) {
-  $h = [Native]::FindWindowW("FileLocker.Shell", [IntPtr]::Zero)
+  $h = [Native]::FindWindowW((Get-ShellClass $data), [IntPtr]::Zero)
   if ($h -eq [IntPtr]::Zero) { throw "shell window not found" }
   [Native]::PostMessageW($h, $msg, [IntPtr]$w, [IntPtr]$l) | Out-Null
 }
@@ -43,7 +43,9 @@ function Unlock-Test-Vault($main) {
 }
 function Drive($main) { (((Texts $main) -match '^Unlocked as drive ([A-Z]:)$')[0]) -replace 'Unlocked as drive ', '' }
 
-if (-not (Get-Process FileLocker -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe })) { Start-Process $Exe }
+$proc = Get-Process FileLocker -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Select-Object -First 1
+if (-not $proc) { $proc = Start-Process $Exe -PassThru }
+Use-Process $proc.Id
 $main = Get-Win "File Locker"
 
 Step "auto-lock when Windows is locked"
@@ -78,13 +80,13 @@ Start-Process $Exe -ArgumentList "--move-into", "`"$src\Holiday Photos`"" -Wait
 Start-Process $Exe -ArgumentList "--move-into", "`"$src\notes.txt`"" -Wait
 $move = Get-Win "Move into vault"
 Wait-Until { (Texts $move) -contains "Move 2 items into a vault" } "both items collected"
-& $shot -Title "Move into vault" -Out (Join-Path $S "10-move.png") | Out-Null
+& $shot -ProcessId $script:AppPid -Title "Move into vault" -Out (Join-Path $S "10-move.png") | Out-Null
 Click $move "Move"
 $u = Get-Win "Unlock vault"
 Set-Text (Get-Edits $u)[0] $PW
 Click $u "Unlock"
 Wait-Until { (Texts $move) -match '^Moved 2 items into' } "move finished" 60000
-& $shot -Title "Move into vault" -Out (Join-Path $S "11-move-done.png") | Out-Null
+& $shot -ProcessId $script:AppPid -Title "Move into vault" -Out (Join-Path $S "11-move-done.png") | Out-Null
 $drive = Drive $main
 if ((Test-Path "$src\Holiday Photos") -or (Test-Path "$src\notes.txt")) { throw "originals still present" }
 if (@(Get-ChildItem "$drive\Holiday Photos").Count -ne 5) { throw "photos missing in vault" }
@@ -92,9 +94,6 @@ if ((Get-Content "$drive\notes.txt") -ne "move me") { throw "notes wrong in vaul
 Click $move "Close"
 
 Step "tray menu: Lock all vaults"
-Send-ShellMessage (0x8000 + 1) 0 0x007B   # WM_TRAY with WM_CONTEXTMENU
-$menu = $null
-Wait-Until { $script:menu = $A::RootElement.FindFirst($TS::Children, (New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, "#32768"))); $null -ne $script:menu } "tray menu"
 # Classic Win32 menu items are not exposed to UI Automation, and a menu opened
 # by a synthetic message gets no keyboard focus. Find the item through the
 # menu handle and click it with the mouse, as a person would.
@@ -129,8 +128,47 @@ public static class TrayMenu {
 "@
 }
 [TrayMenu]::SetProcessDPIAware() | Out-Null
-Start-Sleep -Milliseconds 300
-if (-not [TrayMenu]::Click([IntPtr]$menu.Current.NativeWindowHandle, "Lock all vaults")) { throw "menu item not found" }
+function Click-Tray([string]$item) {
+  Send-ShellMessage (0x8000 + 1) 0 0x007B   # WM_TRAY with WM_CONTEXTMENU
+  $script:menu = $null
+  Wait-Until { $script:menu = $A::RootElement.FindFirst($TS::Children, (Get-AppCondition $A::ClassNameProperty "#32768")); $null -ne $script:menu } "tray menu"
+  Start-Sleep -Milliseconds 300
+  if (-not [TrayMenu]::Click([IntPtr]$script:menu.Current.NativeWindowHandle, $item)) { throw "menu item '$item' not found" }
+}
+Click-Tray "Lock all vaults"
 Wait-Until { (Texts $main) -contains "Locked" } "locked from tray"
+
+Step "Exit is refused while a recovery key is unsaved"
+Click $main "Create vault…"
+$create = Get-Win "Create a vault"
+$e = Get-Edits $create
+Set-Text $e[0] "Second Vault"
+Set-Text $e[1] $vaults
+Set-Text $e[2] $PW
+Set-Text $e[3] $PW
+Send-Key $create "Enter"
+Wait-Until { (Texts $create) -contains "Save your recovery key" } "recovery key page"
+Click-Tray "Exit"
+$boxName = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "Finish creating your vault")
+$box = $null
+Wait-Until { $script:box = $create.FindFirst($TS::Children, $boxName); $null -ne $script:box } "exit warning"
+[Native]::PostMessageW([IntPtr]$script:box.Current.NativeWindowHandle, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null  # an OK-only box answers to IDCANCEL
+Start-Sleep -Milliseconds 500
+if ($proc.HasExited) { throw "File Locker exited and the recovery key is lost" }
+Click $create "I saved my recovery key somewhere safe"
+Click $create "Finish"
+Wait-Until { (Texts $main) -match '^Unlocked as drive' } "second vault unlocked"
+
+Step "vault menu"
+Start-Sleep -Milliseconds 500
+$more = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "•••")
+$p = $main.FindFirst($TS::Descendants, $more).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+$p.Invoke()
+Find-Named $main "Show vault folder" | Out-Null
+& $shot -ProcessId $script:AppPid -Title "File Locker" -Out (Join-Path $S "12-menu.png") | Out-Null
+
+Step "Exit locks everything and ends the process"
+Click-Tray "Exit"
+Wait-Until { $proc.HasExited } "process ended"
 
 Write-Host "ALL GUI CHECKS (2) PASSED"

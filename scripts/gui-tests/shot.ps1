@@ -1,5 +1,5 @@
 # Captures a visible top-level window by exact title into a PNG (works even if covered).
-param([string]$Title, [string]$Out)
+param([string]$Title, [string]$Out, [int]$ProcessId = 0)
 Add-Type -AssemblyName System.Drawing
 if (-not ("Win" -as [type])) {
 Add-Type @"
@@ -14,12 +14,14 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   public struct RECT { public int Left, Top, Right, Bottom; }
-  public static IntPtr Find(string title) {
+  public static IntPtr Find(string title, uint wanted) {
     IntPtr found = IntPtr.Zero;
     EnumWindows((h, l) => {
       var sb = new StringBuilder(256); GetWindowText(h, sb, 256);
-      if (IsWindowVisible(h) && sb.ToString() == title) { found = h; return false; }
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if ((wanted == 0 || pid == wanted) && IsWindowVisible(h) && sb.ToString() == title) { found = h; return false; }
       return true; }, IntPtr.Zero);
     return found;
   }
@@ -28,7 +30,7 @@ public static class Win {
 }
 [Win]::SetProcessDPIAware() | Out-Null
 $h = [IntPtr]::Zero
-for ($i = 0; $i -lt 50 -and $h -eq [IntPtr]::Zero; $i++) { $h = [Win]::Find($Title); if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 200 } }
+for ($i = 0; $i -lt 50 -and $h -eq [IntPtr]::Zero; $i++) { $h = [Win]::Find($Title, $ProcessId); if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 200 } }
 if ($h -eq [IntPtr]::Zero) { "window '$Title' not found"; exit 1 }
 Start-Sleep -Milliseconds 700
 $r = New-Object Win+RECT

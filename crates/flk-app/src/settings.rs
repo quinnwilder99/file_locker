@@ -1,12 +1,16 @@
 //! Settings and the list of known vaults, saved as JSON in
 //! `%APPDATA%\File Locker\settings.json`. Nothing secret is stored here.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "settings.json";
+/// A damaged settings file is kept under this name, because the next save
+/// would otherwise destroy the vault list in it.
+const DAMAGED_FILE: &str = "settings.damaged.json";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +58,26 @@ pub fn data_dir() -> PathBuf {
         .join("File Locker")
 }
 
+/// Distinguishes a File Locker running with its own `FILE_LOCKER_DATA_DIR`
+/// from the user's normal one, so that they never talk to each other. Empty
+/// for the normal one. The GUI tests compute the same text.
+pub fn instance_suffix() -> String {
+    env::var_os("FILE_LOCKER_DATA_DIR")
+        .map(|dir| suffix_for(&dir.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+fn suffix_for(dir: &str) -> String {
+    let id: Vec<char> = dir
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    // Window class names are limited to 256 characters.
+    let tail = &id[id.len().saturating_sub(150)..];
+    format!(".{}", tail.iter().collect::<String>())
+}
+
 /// Where the log file lives: `%LOCALAPPDATA%\File Locker`.
 pub fn log_dir() -> PathBuf {
     if let Some(dir) = env::var_os("FILE_LOCKER_DATA_DIR") {
@@ -70,7 +94,10 @@ impl Settings {
     pub fn load_from(dir: &Path) -> Self {
         match fs::read(dir.join(FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("settings unreadable, using defaults: {e}");
+                log::warn!("settings damaged, using defaults; kept as {DAMAGED_FILE}: {e}");
+                if let Err(e) = fs::write(dir.join(DAMAGED_FILE), &bytes) {
+                    log::warn!("could not keep the damaged settings: {e}");
+                }
                 Self::default()
             }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
@@ -81,14 +108,15 @@ impl Settings {
         }
     }
 
-    /// Saves atomically (temporary file, then rename).
+    /// Saves atomically (temporary file, flushed to disk, then rename), so a
+    /// power cut leaves either the old settings or the new ones.
     pub fn save_to(&self, dir: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)?;
         let tmp = dir.join(format!("{FILE}.tmp"));
-        fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(self).expect("settings serialize"),
-        )?;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(self).expect("settings serialize"))?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp, dir.join(FILE))
     }
 }
@@ -96,6 +124,12 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_names_are_safe_for_mutexes_and_window_classes() {
+        assert_eq!(suffix_for("C:\\Temp\\App Data"), ".c__temp_app_data");
+        assert_eq!(suffix_for(&"x".repeat(400)).len(), 151);
+    }
 
     #[test]
     fn round_trips_and_tolerates_bad_files() {
@@ -116,6 +150,13 @@ mod tests {
 
         fs::write(dir.path().join(FILE), b"{ not json").unwrap();
         assert_eq!(Settings::load_from(dir.path()), Settings::default());
+
+        // The damaged file survives the next save.
+        Settings::default().save_to(dir.path()).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join(DAMAGED_FILE)).unwrap(),
+            b"{ not json"
+        );
 
         // Unknown and missing fields are fine (older or newer versions).
         fs::write(dir.path().join(FILE), br#"{"hotkey": false, "future": 1}"#).unwrap();

@@ -26,9 +26,10 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
     SetForegroundWindow, SetMenuDefaultItem, SetTimer, TrackPopupMenuEx, TranslateMessage, HICON,
     IMAGE_ICON, LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SMTO_ABORTIFHUNG,
     SM_CXSMICON, SM_CYSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_COPYDATA,
@@ -40,7 +41,14 @@ use crate::app::App;
 use crate::system::wide;
 use crate::{actions, ui};
 
-const CLASS: &str = "FileLocker.Shell";
+/// The hidden window's class, by which later launches find this one.
+fn class_name() -> Vec<u16> {
+    wide(&format!(
+        "FileLocker.Shell{}",
+        crate::settings::instance_suffix()
+    ))
+}
+
 /// Marks `WM_COPYDATA` messages from another File Locker process.
 const COPYDATA_ARGS: usize = 0x464C_4B41;
 
@@ -125,7 +133,7 @@ pub fn stop() {
 /// Hands the command line to an already running File Locker. Returns false
 /// if none answered.
 pub fn forward_to_running(args: &[String]) -> bool {
-    let class = wide(CLASS);
+    let class = class_name();
     let payload: Vec<u16> = args.join("\0").encode_utf16().collect();
     for _ in 0..50 {
         // SAFETY: plain window lookup and a synchronous WM_COPYDATA send; the
@@ -133,6 +141,11 @@ pub fn forward_to_running(args: &[String]) -> bool {
         unsafe {
             let target = FindWindowW(class.as_ptr(), null());
             if !target.is_null() {
+                // This process was started by the user, the running one was
+                // not: let it bring its window to the front.
+                let mut pid = 0;
+                GetWindowThreadProcessId(target, &mut pid);
+                AllowSetForegroundWindow(pid);
                 let data = COPYDATASTRUCT {
                     dwData: COPYDATA_ARGS,
                     cbData: (payload.len() * 2) as u32,
@@ -161,7 +174,7 @@ fn run(ready: std::sync::mpsc::Sender<()>) {
     // SAFETY: standard window creation and message loop on this thread.
     unsafe {
         let instance = GetModuleHandleW(null());
-        let class = wide(CLASS);
+        let class = class_name();
         let mut wc: WNDCLASSW = zeroed();
         wc.lpfnWndProc = Some(window_proc);
         wc.hInstance = instance;
@@ -331,7 +344,8 @@ fn lock_missing() {
 
 fn check_idle() {
     let minutes = app().settings().idle_minutes;
-    if minutes == 0 || !app().any_unlocked() {
+    // A long move needs no keyboard or mouse; locking would break it off.
+    if minutes == 0 || !app().any_unlocked() || app().moving() {
         return;
     }
     // SAFETY: plain system queries.
@@ -427,7 +441,11 @@ fn update_tray_icon(hwnd: HWND, operation: u32) {
     };
     copy_into(&mut data.szTip, &tip);
     // SAFETY: valid NOTIFYICONDATAW for our window.
-    unsafe { Shell_NotifyIconW(operation, &data) };
+    // The shell keeps its own copy of the icon.
+    unsafe {
+        Shell_NotifyIconW(operation, &data);
+        DestroyIcon(data.hIcon);
+    }
 }
 
 fn remove_tray_icon(hwnd: HWND) {
@@ -512,13 +530,9 @@ fn run_command(hwnd: HWND, command: u32, vaults: &[crate::app::VaultView]) {
         ID_CREATE => ui::show_create(),
         ID_SETTINGS => ui::show_settings(),
         ID_LOCK_ALL => {
-            actions::lock_all_interactive(app(), hwnd as isize);
+            actions::lock_all_in_background(app().clone(), hwnd as isize, || {});
         }
-        ID_EXIT => {
-            if actions::lock_all_interactive(app(), hwnd as isize) {
-                ui::quit();
-            }
-        }
+        ID_EXIT => ui::request_exit(),
         id if id >= ID_VAULT_BASE => {
             let index = ((id - ID_VAULT_BASE) / 4) as usize;
             let Some(vault) = vaults.get(index) else {
@@ -528,7 +542,7 @@ fn run_command(hwnd: HWND, command: u32, vaults: &[crate::app::VaultView]) {
                 ACTION_UNLOCK => ui::show_unlock(vault.path.clone()),
                 ACTION_OPEN => crate::system::open_in_explorer(&format!("{}\\", vault.drive)),
                 ACTION_LOCK => {
-                    actions::lock_interactive(app(), &vault.path, hwnd as isize);
+                    actions::lock_in_background(app().clone(), vault.path.clone(), hwnd as isize);
                 }
                 _ => {}
             }

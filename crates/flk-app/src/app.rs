@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +49,11 @@ pub struct App {
     settings: Mutex<Settings>,
     unlocked: Mutex<HashMap<String, Unlocked>>,
     busy: Mutex<HashSet<String>>,
+    /// Counts "lock everything" events, so that an unlock already under way
+    /// when one happens does not leave a vault open behind the lock screen.
+    lock_epoch: AtomicU64,
+    /// A "Move into vault" is running; idle auto-lock waits for it.
+    moving: AtomicBool,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -60,6 +66,12 @@ fn key(path: &Path) -> String {
         .to_lowercase()
 }
 
+/// Whether one path is the other, or lies inside it.
+pub fn overlaps(a: &Path, b: &Path) -> bool {
+    let (a, b) = (key(a), key(b));
+    Path::new(&a).starts_with(&b) || Path::new(&b).starts_with(&a)
+}
+
 impl App {
     pub fn new(data_dir: PathBuf, on_change: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
         let settings = Settings::load_from(&data_dir);
@@ -68,6 +80,8 @@ impl App {
             settings: Mutex::new(settings),
             unlocked: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
+            lock_epoch: AtomicU64::new(0),
+            moving: AtomicBool::new(false),
             on_change,
         })
     }
@@ -194,6 +208,25 @@ impl App {
         list
     }
 
+    pub fn moving(&self) -> bool {
+        self.moving.load(Ordering::SeqCst)
+    }
+
+    pub fn set_moving(&self, moving: bool) {
+        self.moving.store(moving, Ordering::SeqCst);
+    }
+
+    /// Runs `work` with the vault marked busy. Returns `None` without running
+    /// it if something else is already working on the vault.
+    pub fn while_busy<R>(&self, path: &Path, work: impl FnOnce() -> R) -> Option<R> {
+        if !self.set_busy(path, true) {
+            return None;
+        }
+        let result = work();
+        self.set_busy(path, false);
+        Some(result)
+    }
+
     fn set_busy(&self, path: &Path, busy: bool) -> bool {
         let k = key(path);
         let changed = {
@@ -212,24 +245,43 @@ impl App {
 
     /// Unlocks with a password and mounts the vault. Returns the drive, like
     /// `"V:"`. Slow by design (about a second): call it off the UI thread.
-    pub fn unlock(&self, path: &Path, password: &[u8]) -> Result<String, String> {
+    /// Setting `cancel` meanwhile keeps the vault locked.
+    pub fn unlock(
+        &self,
+        path: &Path,
+        password: &[u8],
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
         if let Some(drive) = self.drive(path) {
             return Ok(drive);
         }
-        if !self.set_busy(path, true) {
-            return Err("This vault is already being unlocked.".into());
-        }
-        let result = Vault::unlock(path, password)
-            .map_err(|e| friendly(&e))
-            .and_then(|vault| self.mount_vault(path, vault));
-        self.set_busy(path, false);
-        result
+        let epoch = self.lock_epoch();
+        self.while_busy(path, || {
+            let vault = Vault::unlock(path, password).map_err(|e| friendly(&e))?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Unlocking was cancelled.".into());
+            }
+            self.mount_vault(path, vault, epoch)
+        })
+        .unwrap_or_else(|| {
+            Err("File Locker is still working on this vault. Try again in a moment.".into())
+        })
     }
 
-    /// Mounts a vault that is already unlocked (after creating or recovering it).
-    pub fn mount_vault(&self, path: &Path, vault: Vault) -> Result<String, String> {
+    /// Pass this to [`mount_vault`](Self::mount_vault), read before the slow
+    /// work that leads up to it.
+    pub fn lock_epoch(&self) -> u64 {
+        self.lock_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Mounts a vault that is already unlocked (after creating or recovering
+    /// it), unless everything was locked since `epoch`.
+    pub fn mount_vault(&self, path: &Path, vault: Vault, epoch: u64) -> Result<String, String> {
         if let Some(drive) = self.drive(path) {
             return Ok(drive);
+        }
+        if self.lock_epoch() != epoch {
+            return Err(LOCKED_MEANWHILE.into());
         }
         if !flk_mount::winfsp_available() {
             return Err(WINFSP_MISSING.into());
@@ -248,15 +300,25 @@ impl App {
             MountError::WinFspMissing => WINFSP_MISSING.to_string(),
             MountError::Failed(why) => format!("The vault could not be opened as a drive ({why})."),
         })?;
-        self.unlocked.lock().unwrap().insert(
-            key(path),
-            Unlocked {
-                mount,
-                drive: drive.clone(),
-                root: entry.path.clone(),
-                name: entry.name.clone(),
-            },
-        );
+        {
+            // `lock_all` raises the epoch before it takes this lock, so it
+            // either is seen here or finds the vault in the map.
+            let mut unlocked = self.unlocked.lock().unwrap();
+            if self.lock_epoch() != epoch {
+                drop(unlocked);
+                drop(mount);
+                return Err(LOCKED_MEANWHILE.into());
+            }
+            unlocked.insert(
+                key(path),
+                Unlocked {
+                    mount,
+                    drive: drive.clone(),
+                    root: entry.path.clone(),
+                    name: entry.name.clone(),
+                },
+            );
+        }
         let k = key(path);
         let remembered = drive.clone();
         if let Err(e) = self.update_settings(|s| {
@@ -328,6 +390,7 @@ impl App {
                 return Err(open);
             }
         }
+        self.lock_epoch.fetch_add(1, Ordering::SeqCst);
         let removed: Vec<Unlocked> = self
             .unlocked
             .lock()
@@ -419,6 +482,9 @@ impl App {
 pub const WINFSP_MISSING: &str =
     "WinFsp, which File Locker needs to open vaults as drives, is not installed. Reinstall File Locker to add it.";
 
+const LOCKED_MEANWHILE: &str =
+    "All vaults were locked while this one was being unlocked. Enter the password again.";
+
 /// Checks a new password and its confirmation.
 pub fn check_new_password(password: &str, confirm: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD_CHARS {
@@ -493,6 +559,10 @@ pub fn friendly(error: &Error) -> String {
         Error::WrongPassword => "That password is not correct.".into(),
         Error::WrongRecoveryKey => "That recovery key does not belong to this vault.".into(),
         Error::InvalidRecoveryKey(why) => format!("That is not a valid recovery key: {why}."),
+        Error::NotAVault(path) if !path.exists() => format!(
+            "The vault folder “{}” was not found. If it is on a USB stick or another drive, connect it and try again. If you moved it, remove it from the list and use “Add existing”.",
+            path.display()
+        ),
         Error::NotAVault(path) => format!("“{}” is not a File Locker vault.", path.display()),
         Error::UnsupportedVersion(_) => {
             "This vault was made by a newer version of File Locker. Update File Locker to open it."
@@ -570,6 +640,46 @@ mod tests {
         assert!(check_new_password("short", "short").is_err());
         assert!(check_new_password("long enough", "long enougH").is_err());
         assert!(check_new_password("long enough", "long enough").is_ok());
+    }
+
+    #[test]
+    fn locking_everything_or_cancelling_stops_an_unlock_under_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let epoch = app.lock_epoch();
+        let (root, vault, _) = app.create_vault(tmp.path(), "V", b"some password").unwrap();
+        // Windows gets locked while the vault is on its way to being mounted.
+        app.lock_all(true).unwrap();
+        assert_eq!(
+            app.mount_vault(&root, vault, epoch),
+            Err(LOCKED_MEANWHILE.into())
+        );
+        assert!(app
+            .unlock(&root, b"some password", &AtomicBool::new(true))
+            .unwrap_err()
+            .contains("cancelled"));
+        assert!(!app.any_unlocked());
+        assert!(!app.vaults()[0].busy);
+    }
+
+    #[test]
+    fn a_missing_vault_folder_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let why = app(tmp.path())
+            .unlock(&tmp.path().join("gone"), b"x", &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(why.contains("was not found"), "{why}");
+    }
+
+    #[test]
+    fn overlapping_paths() {
+        let overlap = |a: &str, b: &str| overlaps(Path::new(a), Path::new(b));
+        assert!(overlap("C:\\Vault", "c:\\vault\\"));
+        assert!(overlap("C:\\Vault\\d", "C:\\Vault"));
+        assert!(overlap("C:\\", "C:\\Vault"));
+        // A shared beginning of a name is not the same folder.
+        assert!(!overlap("C:\\Vault notes.txt", "C:\\Vault"));
+        assert!(!overlap("C:\\Work", "C:\\Work Vault"));
     }
 
     #[test]

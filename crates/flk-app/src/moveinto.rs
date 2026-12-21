@@ -3,12 +3,14 @@
 //!
 //! An original is deleted only after its whole copy has been verified. If
 //! anything fails or the user stops, unfinished copies are removed and the
-//! originals stay where they were.
+//! originals stay where they were. Only what was copied is deleted: a file that
+//! was changed or added in the meantime is never removed.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 const BUFFER: usize = 1024 * 1024;
 
@@ -26,6 +28,17 @@ pub struct Report {
     /// Sources left in place, with the reason.
     pub kept: Vec<(PathBuf, String)>,
     pub cancelled: bool,
+}
+
+/// What was copied from one source, and so may be deleted.
+#[derive(Default)]
+struct Copied {
+    /// Each file with its size and modification time from before the copy.
+    files: Vec<(PathBuf, (u64, SystemTime))>,
+    /// Folders, each before the folders inside it.
+    dirs: Vec<PathBuf>,
+    /// Links and other special entries that were not copied.
+    links: usize,
 }
 
 enum Failure {
@@ -70,30 +83,38 @@ pub fn move_into(
             continue;
         }
         let target = unique_target(dest, name);
-        let mut links = 0;
-        match copy_tree(source, &target, cancel, &mut state, progress, &mut links) {
-            Ok(()) if links > 0 => {
+        let mut copied = Copied::default();
+        match copy_tree(source, &target, cancel, &mut state, progress, &mut copied) {
+            Ok(()) if copied.links > 0 => {
                 report.kept.push((
                     source.clone(),
                     "copied, but the original was kept because it contains shortcuts or links that were not copied".into(),
                 ));
             }
-            Ok(()) => match remove_original(source) {
+            Ok(()) => match remove_originals(&copied) {
                 Ok(()) => report.moved.push((source.clone(), target)),
                 Err(e) => report.kept.push((
                     source.clone(),
-                    format!("copied, but the original could not be deleted: {e}"),
+                    format!("copied, but the original was not fully deleted: {e}"),
                 )),
             },
             Err(failure) => {
-                let _ = remove_tree(&target);
-                match failure {
+                let leftover = remove_tree(&target).is_err();
+                let mut why = match failure {
                     Failure::Cancelled => {
                         report.cancelled = true;
-                        report.kept.push((source.clone(), "stopped".into()));
+                        "stopped".to_string()
                     }
-                    Failure::Io(why) => report.kept.push((source.clone(), why)),
+                    Failure::Io(why) => why,
+                };
+                if leftover {
+                    // For example, the vault was locked during the copy.
+                    why.push_str(&format!(
+                        " (an unfinished copy may remain in the vault as “{}”)",
+                        target.file_name().unwrap_or(name).to_string_lossy()
+                    ));
                 }
+                report.kept.push((source.clone(), why));
             }
         }
     }
@@ -140,11 +161,12 @@ fn copy_tree(
     cancel: &AtomicBool,
     state: &mut Progress,
     progress: &mut dyn FnMut(&Progress),
-    links: &mut usize,
+    copied: &mut Copied,
 ) -> Result<(), Failure> {
     let meta = fs::symlink_metadata(source)?;
     if meta.is_dir() {
         fs::create_dir(target)?;
+        copied.dirs.push(source.to_path_buf());
         let mut children: Vec<_> = fs::read_dir(source)?.collect::<io::Result<_>>()?;
         children.sort_by_key(|c| c.file_name());
         for child in children {
@@ -154,15 +176,20 @@ fn copy_tree(
                 cancel,
                 state,
                 progress,
-                links,
+                copied,
             )?;
         }
         Ok(())
     } else if meta.is_file() {
-        copy_and_verify(source, target, cancel, state, progress)
+        copy_and_verify(source, target, cancel, state, progress)?;
+        // Stamped from before the copy, so any later change shows.
+        copied
+            .files
+            .push((source.to_path_buf(), (meta.len(), meta.modified()?)));
+        Ok(())
     } else {
         // Symlinks, junctions and other special entries are not copied.
-        *links += 1;
+        copied.links += 1;
         Ok(())
     }
 }
@@ -240,14 +267,42 @@ fn read_full(input: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// Deletes an original, clearing read-only flags that would block it.
-fn remove_original(path: &Path) -> io::Result<()> {
-    clear_read_only(path);
-    if fs::symlink_metadata(path)?.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
+/// Deletes the originals that were copied, and nothing else: if a file changed
+/// since it was copied, nothing is deleted, and a folder that gained new
+/// entries is left with those entries in it.
+fn remove_originals(copied: &Copied) -> io::Result<()> {
+    let unchanged = |path: &Path, stamp: &(u64, SystemTime)| -> io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_file() && (meta.len(), meta.modified()?) == *stamp {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "{} was changed during the move",
+            path.display()
+        )))
+    };
+    for (path, stamp) in &copied.files {
+        unchanged(path, stamp)?;
     }
+    for (path, stamp) in &copied.files {
+        unchanged(path, stamp)?;
+        clear_read_only(path);
+        fs::remove_file(path)?;
+    }
+    for dir in copied.dirs.iter().rev() {
+        clear_read_only(dir);
+        fs::remove_dir(dir).map_err(|e| {
+            if e.kind() == io::ErrorKind::DirectoryNotEmpty {
+                io::Error::other(format!(
+                    "new items were added to {} during the move",
+                    dir.display()
+                ))
+            } else {
+                e
+            }
+        })?;
+    }
+    Ok(())
 }
 
 fn clear_read_only(path: &Path) {
@@ -259,13 +314,6 @@ fn clear_read_only(path: &Path) {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
-    }
-    if meta.is_dir() {
-        if let Ok(items) = fs::read_dir(path) {
-            for item in items.flatten() {
-                clear_read_only(&item.path());
-            }
-        }
     }
 }
 
@@ -359,6 +407,55 @@ mod tests {
         assert!(report.moved.is_empty());
         assert_eq!(fs::read_dir(&src).unwrap().count(), 3, "originals kept");
         assert!(!dest.join("big").exists(), "partial copy removed");
+    }
+
+    /// Moves a folder of two files, running `meddle` on it once the copy of
+    /// the second file has started (so the first is already verified).
+    fn move_while(meddle: impl Fn(&Path)) -> (tempfile::TempDir, Report) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        fs::write(src.join("a.txt"), b"first").unwrap();
+        fs::write(src.join("b.txt"), b"second").unwrap();
+        let mut done = false;
+        let report = move_into(
+            std::slice::from_ref(&src),
+            &tmp.path().join("dest"),
+            &AtomicBool::new(false),
+            &mut |p| {
+                if p.current.ends_with("b.txt") && !done {
+                    done = true;
+                    meddle(&src);
+                }
+            },
+        );
+        assert!(done);
+        (tmp, report)
+    }
+
+    #[test]
+    fn a_file_changed_during_the_move_is_not_deleted() {
+        let (tmp, report) =
+            move_while(|src| fs::write(src.join("a.txt"), b"newer, unsaved elsewhere").unwrap());
+        assert!(report.moved.is_empty());
+        assert!(report.kept[0].1.contains("changed during the move"));
+        let src = tmp.path().join("src");
+        assert_eq!(
+            fs::read(src.join("a.txt")).unwrap(),
+            b"newer, unsaved elsewhere"
+        );
+        assert!(src.join("b.txt").exists());
+    }
+
+    #[test]
+    fn a_file_added_during_the_move_is_not_deleted() {
+        let (tmp, report) = move_while(|src| fs::write(src.join("late.txt"), b"late").unwrap());
+        assert!(report.moved.is_empty());
+        assert!(report.kept[0].1.contains("new items were added"));
+        let src = tmp.path().join("src");
+        assert_eq!(fs::read(src.join("late.txt")).unwrap(), b"late");
+        assert!(!src.join("a.txt").exists());
     }
 
     #[test]

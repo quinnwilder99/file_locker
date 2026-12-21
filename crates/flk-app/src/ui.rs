@@ -15,7 +15,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use vault_core::Vault;
 use zeroize::Zeroizing;
 
-use crate::app::{check_new_password, password_strength, App, VaultView};
+use crate::app::{check_new_password, overlaps, password_strength, App, VaultView};
 use crate::moveinto::{move_into, Report};
 use crate::system::{self, error_box, message_box, MB_ICONINFORMATION, MB_OK};
 use crate::{actions, shell};
@@ -44,6 +44,8 @@ pub struct Ui {
 struct State {
     unlock_path: Option<PathBuf>,
     after_unlock: Option<AfterUnlock>,
+    /// Set to abandon the unlock under way.
+    unlock_cancel: Arc<AtomicBool>,
     /// The vault just created, unlocked, until the wizard finishes.
     created: Option<(PathBuf, Vault)>,
     recovery_text: Zeroizing<String>,
@@ -52,7 +54,6 @@ struct State {
     move_sources: Vec<PathBuf>,
     move_targets: Vec<PathBuf>,
     move_cancel: Arc<AtomicBool>,
-    moving: bool,
     centered: HashSet<&'static str>,
 }
 
@@ -163,7 +164,36 @@ pub fn refresh() {
     post(refresh_now);
 }
 
-pub fn quit() {
+/// Exits after locking everything, unless that would lose something.
+pub fn request_exit() {
+    post(|ui| {
+        let d = &ui.create;
+        if d.get_busy() || ui.state.borrow().created.is_some() {
+            // The recovery key is shown only once.
+            present(ui, "create", d.window());
+            message_box(
+                hwnd(d.window()),
+                "Finish creating your vault",
+                "File Locker cannot exit yet: save the recovery key of your new vault and press Finish first.\n\nWithout it, a forgotten password means losing your files.",
+                MB_OK | system::MB_ICONWARNING,
+            );
+            return;
+        }
+        if ui.app.moving() {
+            present(ui, "move", ui.mover.window());
+            message_box(
+                hwnd(ui.mover.window()),
+                "Files are being moved",
+                "File Locker cannot exit while it is moving files into a vault. Wait until it is done, or press Stop.",
+                MB_OK | system::MB_ICONWARNING,
+            );
+            return;
+        }
+        actions::lock_all_in_background(ui.app.clone(), 0, quit);
+    });
+}
+
+fn quit() {
     post(|ui| {
         for window in [
             ui.main.window(),
@@ -242,7 +272,18 @@ fn wire_main(ui: &Rc<Ui>) {
         with_ui(|ui| {
             if let Some(v) = vault_at(ui, i) {
                 status(ui, "", false);
-                actions::lock_interactive(&ui.app, &v.path, hwnd(ui.main.window()));
+                actions::lock_in_background(ui.app.clone(), v.path, hwnd(ui.main.window()));
+            }
+        });
+    });
+    ui.main.on_show_folder(|i| {
+        with_ui(|ui| {
+            let Some(v) = vault_at(ui, i) else { return };
+            if v.path.is_dir() {
+                system::open_in_explorer(&v.path.display().to_string());
+            } else {
+                let text = format!("The vault folder “{}” was not found.", v.path.display());
+                status(ui, &text, true);
             }
         });
     });
@@ -291,7 +332,7 @@ fn wire_main(ui: &Rc<Ui>) {
     ui.main.on_lock_all(|| {
         with_ui(|ui| {
             status(ui, "", false);
-            actions::lock_all_interactive(&ui.app, hwnd(ui.main.window()));
+            actions::lock_all_in_background(ui.app.clone(), hwnd(ui.main.window()), || {});
         });
     });
 }
@@ -312,6 +353,11 @@ fn open_unlock(ui: &Rc<Ui>, path: PathBuf, after: Option<AfterUnlock>) {
         .map(|e| e.name)
         .unwrap_or_else(|| path.display().to_string());
     let d = &ui.unlock;
+    if d.get_busy() {
+        // Another unlock is under way; do not mix the two up.
+        present(ui, "unlock", d.window());
+        return;
+    }
     d.set_vault_name(name.into());
     d.set_vault_path(path.display().to_string().into());
     d.set_error("".into());
@@ -326,6 +372,18 @@ fn open_unlock(ui: &Rc<Ui>, path: PathBuf, after: Option<AfterUnlock>) {
     d.invoke_focus_password();
 }
 
+/// Closes the unlock window and abandons an unlock under way.
+fn cancel_unlock(ui: &Ui) {
+    {
+        let mut st = ui.state.borrow_mut();
+        st.after_unlock = None;
+        st.unlock_cancel.store(true, Ordering::SeqCst);
+    }
+    ui.unlock.set_password("".into());
+    ui.unlock.set_busy(false);
+    let _ = ui.unlock.hide();
+}
+
 fn wire_unlock(ui: &Rc<Ui>) {
     ui.unlock.on_unlock(|password| {
         with_ui(|ui| {
@@ -338,25 +396,34 @@ fn wire_unlock(ui: &Rc<Ui>) {
             d.set_error("".into());
             d.set_busy(true);
             let app = ui.app.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            ui.state.borrow_mut().unlock_cancel = cancel.clone();
             spawn(move || {
-                let result = app.unlock(&path, password.as_bytes());
-                post(move |ui| finish_unlock(ui, result));
+                let result = app.unlock(&path, password.as_bytes(), &cancel);
+                post(move |ui| {
+                    if !cancel.load(Ordering::SeqCst) {
+                        finish_unlock(ui, result);
+                    } else if result.is_ok() {
+                        // Cancelled at the very last moment: undo it.
+                        actions::lock_in_background(ui.app.clone(), path, 0);
+                    }
+                });
             });
         });
     });
     ui.unlock.on_cancel(|| {
-        with_ui(|ui| {
-            ui.state.borrow_mut().after_unlock = None;
-            let _ = ui.unlock.hide();
-        });
+        with_ui(|ui| cancel_unlock(ui));
+    });
+    ui.unlock.window().on_close_requested(|| {
+        with_ui(|ui| cancel_unlock(ui));
+        slint::CloseRequestResponse::HideWindow
     });
     ui.unlock.on_forgot(|| {
         with_ui(|ui| {
             let Some(path) = ui.state.borrow().unlock_path.clone() else {
                 return;
             };
-            ui.state.borrow_mut().after_unlock = None;
-            let _ = ui.unlock.hide();
+            cancel_unlock(ui);
             open_recover(ui, path);
         });
     });
@@ -377,7 +444,10 @@ fn finish_unlock(ui: &Rc<Ui>, result: Result<String, String>) {
                 None => {}
             }
         }
-        Err(e) => {
+        Err(mut e) => {
+            if system::caps_lock_on() {
+                e.push_str(" Caps Lock is on.");
+            }
             d.set_error(e.into());
             d.invoke_focus_password();
         }
@@ -402,6 +472,11 @@ fn open_create(ui: &Rc<Ui>) {
         d.set_key_note("".into());
     }
     present(ui, "create", d.window());
+}
+
+fn clear_create_passwords(ui: &Ui) {
+    ui.create.set_password("".into());
+    ui.create.set_confirm("".into());
 }
 
 fn wire_create(ui: &Rc<Ui>) {
@@ -445,9 +520,15 @@ fn wire_create(ui: &Rc<Ui>) {
     ui.create.on_copy_key(|| {
         with_ui(|ui| {
             let text = ui.state.borrow().recovery_text.clone();
-            let ok = system::set_clipboard(hwnd(ui.create.window()), &text);
-            ui.create
-                .set_key_note(if ok { "Copied." } else { "Could not copy." }.into());
+            let ok = system::set_secret_clipboard(hwnd(ui.create.window()), &text);
+            ui.create.set_key_note(
+                if ok {
+                    "Copied. Now paste it somewhere safe."
+                } else {
+                    "Could not copy."
+                }
+                .into(),
+            );
         });
     });
     ui.create.on_save_key(|| {
@@ -484,6 +565,7 @@ fn wire_create(ui: &Rc<Ui>) {
     });
     ui.create.on_cancel(|| {
         with_ui(|ui| {
+            clear_create_passwords(ui);
             let _ = ui.create.hide();
         });
     });
@@ -505,6 +587,7 @@ fn wire_create(ui: &Rc<Ui>) {
                 }
                 finish_wizard(ui, false);
             }
+            clear_create_passwords(ui);
             slint::CloseRequestResponse::HideWindow
         })
         .unwrap_or_default()
@@ -547,9 +630,16 @@ fn finish_wizard(ui: &Rc<Ui>, unlock_now: bool) {
     let Some((root, vault)) = created else { return };
     if unlock_now {
         let app = ui.app.clone();
+        let epoch = app.lock_epoch();
         spawn(move || {
-            let result = app.mount_vault(&root, vault);
-            post(move |ui| finish_unlock(ui, result));
+            let result = app.mount_vault(&root, vault, epoch);
+            post(move |ui| match result {
+                Ok(drive) if ui.app.settings().open_explorer => {
+                    system::open_in_explorer(&format!("{drive}\\"))
+                }
+                Ok(_) => {}
+                Err(e) => status(ui, &e, true),
+            });
         });
     }
     refresh_now(ui);
@@ -560,6 +650,10 @@ fn finish_wizard(ui: &Rc<Ui>, unlock_now: bool) {
 
 fn open_recover(ui: &Rc<Ui>, path: PathBuf) {
     let d = &ui.recover;
+    if d.get_busy() {
+        present(ui, "recover", d.window());
+        return;
+    }
     let name = ui
         .app
         .entry(&path)
@@ -573,6 +667,15 @@ fn open_recover(ui: &Rc<Ui>, path: PathBuf) {
     d.set_busy(false);
     ui.state.borrow_mut().recover_path = Some(path);
     present(ui, "recover", d.window());
+    d.invoke_focus_first();
+}
+
+fn close_recover(ui: &Ui) {
+    let d = &ui.recover;
+    d.set_key("".into());
+    d.set_password("".into());
+    d.set_confirm("".into());
+    let _ = d.hide();
 }
 
 fn wire_recover(ui: &Rc<Ui>) {
@@ -589,20 +692,18 @@ fn wire_recover(ui: &Rc<Ui>) {
             d.set_error("".into());
             d.set_busy(true);
             let app = ui.app.clone();
+            let epoch = app.lock_epoch();
             spawn(move || {
                 // Reset, then unlock straight away: that is what the user wanted.
                 let result = app
                     .recover(&path, &key, password.as_bytes())
-                    .map(|vault| app.mount_vault(&path, vault).ok());
+                    .map(|vault| app.mount_vault(&path, vault, epoch).ok());
                 post(move |ui| {
                     let d = &ui.recover;
                     d.set_busy(false);
                     match result {
                         Ok(drive) => {
-                            d.set_key("".into());
-                            d.set_password("".into());
-                            d.set_confirm("".into());
-                            let _ = d.hide();
+                            close_recover(ui);
                             let name = d.get_vault_name();
                             match drive {
                                 Some(drive) => {
@@ -621,9 +722,11 @@ fn wire_recover(ui: &Rc<Ui>) {
         });
     });
     ui.recover.on_cancel(|| {
-        with_ui(|ui| {
-            let _ = ui.recover.hide();
-        });
+        with_ui(|ui| close_recover(ui));
+    });
+    ui.recover.window().on_close_requested(|| {
+        with_ui(|ui| close_recover(ui));
+        slint::CloseRequestResponse::HideWindow
     });
 }
 
@@ -631,6 +734,10 @@ fn wire_recover(ui: &Rc<Ui>) {
 
 fn open_password(ui: &Rc<Ui>, vault: VaultView) {
     let d = &ui.password;
+    if d.get_busy() {
+        present(ui, "password", d.window());
+        return;
+    }
     d.set_vault_name(vault.name.into());
     d.set_current("".into());
     d.set_password("".into());
@@ -639,6 +746,15 @@ fn open_password(ui: &Rc<Ui>, vault: VaultView) {
     d.set_busy(false);
     ui.state.borrow_mut().password_path = Some(vault.path);
     present(ui, "password", d.window());
+    d.invoke_focus_first();
+}
+
+fn close_password(ui: &Ui) {
+    let d = &ui.password;
+    d.set_current("".into());
+    d.set_password("".into());
+    d.set_confirm("".into());
+    let _ = d.hide();
 }
 
 fn wire_password(ui: &Rc<Ui>) {
@@ -662,10 +778,7 @@ fn wire_password(ui: &Rc<Ui>) {
                     d.set_busy(false);
                     match result {
                         Ok(()) => {
-                            d.set_current("".into());
-                            d.set_password("".into());
-                            d.set_confirm("".into());
-                            let _ = d.hide();
+                            close_password(ui);
                             let name = d.get_vault_name();
                             status(ui, &format!("Password changed for “{name}”."), false);
                             message_box(
@@ -682,9 +795,11 @@ fn wire_password(ui: &Rc<Ui>) {
         });
     });
     ui.password.on_cancel(|| {
-        with_ui(|ui| {
-            let _ = ui.password.hide();
-        });
+        with_ui(|ui| close_password(ui));
+    });
+    ui.password.window().on_close_requested(|| {
+        with_ui(|ui| close_password(ui));
+        slint::CloseRequestResponse::HideWindow
     });
 }
 
@@ -799,7 +914,7 @@ fn describe_sources(sources: &[PathBuf]) -> (String, String) {
 
 fn open_move(ui: &Rc<Ui>, paths: Vec<PathBuf>) {
     let d = &ui.mover;
-    if ui.state.borrow().moving {
+    if ui.app.moving() {
         error_box(
             hwnd(d.window()),
             "A move is already in progress. Wait for it to finish, then try again.",
@@ -861,11 +976,7 @@ fn wire_move(ui: &Rc<Ui>) {
                 return;
             };
             let sources = ui.state.borrow().move_sources.clone();
-            let target_key = target.to_string_lossy().to_lowercase();
-            if let Some(bad) = sources.iter().find(|s| {
-                let s = s.to_string_lossy().to_lowercase();
-                s.starts_with(&target_key) || target_key.starts_with(&s)
-            }) {
+            if let Some(bad) = sources.iter().find(|s| overlaps(s, &target)) {
                 error_box(hwnd(ui.mover.window()), &format!(
                     "“{}” is part of the vault's own folder (or contains it) and cannot be moved into it.",
                     bad.display()
@@ -887,7 +998,7 @@ fn wire_move(ui: &Rc<Ui>) {
     });
     ui.mover.on_dismiss(|| {
         with_ui(|ui| {
-            if !ui.state.borrow().moving {
+            if !ui.app.moving() {
                 ui.state.borrow_mut().move_sources.clear();
                 let _ = ui.mover.hide();
             }
@@ -895,7 +1006,7 @@ fn wire_move(ui: &Rc<Ui>) {
     });
     ui.mover.window().on_close_requested(|| {
         with_ui(|ui| {
-            if ui.state.borrow().moving {
+            if ui.app.moving() {
                 return slint::CloseRequestResponse::KeepWindowShown;
             }
             ui.state.borrow_mut().move_sources.clear();
@@ -913,10 +1024,10 @@ fn start_move(ui: &Rc<Ui>, target: PathBuf) {
     let cancel = Arc::new(AtomicBool::new(false));
     let sources = {
         let mut st = ui.state.borrow_mut();
-        st.moving = true;
         st.move_cancel = cancel.clone();
         st.move_sources.clone()
     };
+    ui.app.set_moving(true);
     let d = &ui.mover;
     d.set_state(1);
     d.set_progress(0.0);
@@ -950,11 +1061,8 @@ fn start_move(ui: &Rc<Ui>, target: PathBuf) {
 
 fn finish_move(ui: &Rc<Ui>, vault: &str, drive: &str, report: Report) {
     let d = &ui.mover;
-    {
-        let mut st = ui.state.borrow_mut();
-        st.moving = false;
-        st.move_sources = report.kept.iter().map(|(p, _)| p.clone()).collect();
-    }
+    ui.app.set_moving(false);
+    ui.state.borrow_mut().move_sources = report.kept.iter().map(|(p, _)| p.clone()).collect();
     d.set_state(2);
     d.set_progress(1.0);
     let moved = report.moved.len();

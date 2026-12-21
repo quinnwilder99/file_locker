@@ -263,9 +263,19 @@ the warning names them and, through the Restart Manager, the programs holding th
 "Move into vault" copies through the unlocked drive, verifies each file byte for byte against
 its original, and deletes an original only after its whole copy verified. Stopping or a failure
 removes the unfinished copy and keeps the original. Items containing links are copied but kept.
+Only what was copied is deleted: files changed or added during the move stay where they are.
+Idle auto-lock waits while a move runs; every other lock trigger still applies.
+
+An unlock takes about a second, during which Windows may be locked or the user may press Esc.
+Locking everything raises a counter that the unlock checks before it adds its drive, so a vault
+never opens behind the lock screen.
+
+Exit is refused while a new vault's recovery key is unsaved (it is shown only once) or a move is
+running. A copied recovery key is kept out of the clipboard history and cloud clipboard.
 
 Settings and the vault list live in `%APPDATA%\File Locker\settings.json` (no secrets); the log in
-`%LOCALAPPDATA%\File Locker\FileLocker.log`. Every new vault gets an `Unlock vault.flkvault` file.
+`%LOCALAPPDATA%\File Locker\FileLocker.log`. A damaged settings file is kept as
+`settings.damaged.json` instead of being overwritten. Every new vault gets an `Unlock vault.flkvault` file.
 
 Installer (Inno Setup, `scripts\build-installer.ps1`): per-machine install, bundles the official
 WinFsp 2.1 MSI (SHA-256 checked at build time) and runs it only if WinFsp is missing, registers
@@ -273,10 +283,13 @@ WinFsp 2.1 MSI (SHA-256 checked at build time) and runs it only if WinFsp is mis
 closes File Locker before upgrading or uninstalling, and leaves vaults and WinFsp in place on
 uninstall.
 
+An instance started with `FILE_LOCKER_DATA_DIR` has its own mutex and window class, so the GUI
+tests run next to the user's File Locker without touching it.
+
 GUI end-to-end tests (`scripts\gui-tests`) drive the real app through UI Automation: create a
 vault through the wizard, unlock / wrong password / lock, the open-files warning, hand-over from
 a second launch, settings and About, auto-lock on Windows lock, sleep, hotkey and folder removal,
-Move into vault (unlocking on the way), and the tray menu.
+Move into vault (unlocking on the way), the tray menu, Enter and Esc, and Exit.
 
 ## Open decisions
 

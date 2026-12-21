@@ -3,10 +3,40 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.For
 $A = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
 
+# The File Locker under test. Windows are only looked up in this process, so
+# the tests never touch a File Locker the user is running.
+$script:AppPid = 0
+function Use-Process([int]$id) { $script:AppPid = $id }
+
+function Get-AppCondition($property, $value) {
+  if (-not $script:AppPid) { throw "call Use-Process first" }
+  New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition($property, $value)),
+    (New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $script:AppPid)))
+}
+
+# The hidden window's class; must match settings::instance_suffix.
+function Get-ShellClass([string]$dataDir) {
+  $id = $dataDir.ToLowerInvariant() -replace '[^a-z0-9]', '_'
+  if ($id.Length -gt 150) { $id = $id.Substring($id.Length - 150) }
+  "FileLocker.Shell.$id"
+}
+
+# Presses a key in one window, whatever has the keyboard focus on the desktop.
+if (-not ("Keys2" -as [type])) {
+Add-Type 'using System; using System.Runtime.InteropServices; public static class Keys2 { [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }'
+}
+function Send-Key($win, [ValidateSet("Enter", "Escape")][string]$key) {
+  $vk, $scan = if ($key -eq "Enter") { 0x0D, 0x1C } else { 0x1B, 0x01 }
+  $h = [IntPtr]$win.Current.NativeWindowHandle
+  [Keys2]::PostMessageW($h, 0x100, [IntPtr]$vk, [IntPtr](1 -bor ($scan -shl 16))) | Out-Null
+  [Keys2]::PostMessageW($h, 0x101, [IntPtr]$vk, [IntPtr](0xC0000001L -bor ($scan -shl 16))) | Out-Null
+}
+
 function Get-Win([string]$title, [int]$timeoutMs = 10000) {
   $deadline = (Get-Date).AddMilliseconds($timeoutMs)
   do {
-    $cond = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, $title)
+    $cond = Get-AppCondition $A::NameProperty $title
     $w = $A::RootElement.FindFirst($TS::Children, $cond)
     if ($w) { return $w }
     Start-Sleep -Milliseconds 200

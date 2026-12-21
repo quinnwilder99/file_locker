@@ -147,6 +147,19 @@ component Link inherits Rectangle {
     }
 }
 
+// Wraps a dialog's contents so that Esc closes it, wherever the focus is.
+component DialogKeys inherits FocusScope {
+    callback escape;
+    focus-on-tab-navigation: false;
+    key-pressed(event) => {
+        if event.text == Key.Escape {
+            root.escape();
+            return accept;
+        }
+        reject
+    }
+}
+
 // A button centred vertically inside a horizontal row.
 component RowButton inherits VerticalLayout {
     in property <string> text;
@@ -170,6 +183,7 @@ component VaultCard inherits Rectangle {
     callback open;
     callback lock;
     callback change-password;
+    callback show-folder;
     callback remove;
     border-radius: 8px;
     background: Theme.card;
@@ -260,6 +274,13 @@ component VaultCard inherits Rectangle {
                 padding: 6px;
                 spacing: 4px;
                 Button {
+                    text: "Show vault folder";
+                    clicked => {
+                        root.show-folder();
+                    }
+                }
+
+                Button {
                     text: "Change password…";
                     clicked => {
                         root.change-password();
@@ -292,6 +313,7 @@ export component MainWindow inherits Window {
     callback open(int);
     callback lock(int);
     callback change-password(int);
+    callback show-folder(int);
     callback remove(int);
     callback create;
     callback add-existing;
@@ -373,6 +395,9 @@ export component MainWindow inherits Window {
                     change-password => {
                         root.change-password(index);
                     }
+                    show-folder => {
+                        root.show-folder(index);
+                    }
                     remove => {
                         root.remove(index);
                     }
@@ -428,67 +453,72 @@ export component UnlockDialog inherits Window {
     public function focus-password() {
         pw.focus();
     }
-    VerticalLayout {
-        padding: 22px;
-        spacing: 12px;
-        Title {
-            title: "Unlock “" + root.vault-name + "”";
-            subtitle: root.vault-path;
-            subtitle-one-line: true;
+    keys := DialogKeys {
+        escape => {
+            root.cancel();
         }
-
-        pw := LineEdit {
-            input-type: InputType.password;
-            placeholder-text: "Password";
-            text <=> root.password;
-            enabled: !root.busy;
-            accepted(text) => {
-                if !root.busy && text != "" {
-                    root.unlock(text);
-                }
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+            Title {
+                title: "Unlock “" + root.vault-name + "”";
+                subtitle: root.vault-path;
+                subtitle-one-line: true;
             }
-        }
 
-        if root.error != "": ErrorText {
-            text: root.error;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            VerticalLayout {
-                alignment: center;
-                Link {
-                    text: "Forgot password?";
-                    clicked => {
-                        root.forgot();
+            pw := LineEdit {
+                input-type: InputType.password;
+                placeholder-text: "Password";
+                text <=> root.password;
+                enabled: !root.busy;
+                accepted(text) => {
+                    if !root.busy && text != "" {
+                        root.unlock(text);
                     }
                 }
             }
 
-            Rectangle {
-                horizontal-stretch: 1;
+            if root.error != "": ErrorText {
+                text: root.error;
             }
-
-            if root.busy: VerticalLayout {
-                alignment: center;
-                Spinner {
-                    width: 22px;
-                    height: 22px;
-                    indeterminate: true;
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Link {
+                        text: "Forgot password?";
+                        clicked => {
+                            root.forgot();
+                        }
+                    }
                 }
-            }
-            Button {
-                text: "Cancel";
-                clicked => {
-                    root.cancel();
-                }
-            }
 
-            Button {
-                text: "Unlock";
-                primary: true;
-                enabled: !root.busy && pw.text != "";
-                clicked => {
-                    root.unlock(pw.text);
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                if root.busy: VerticalLayout {
+                    alignment: center;
+                    Spinner {
+                        width: 22px;
+                        height: 22px;
+                        indeterminate: true;
+                    }
+                }
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+
+                Button {
+                    text: "Unlock";
+                    primary: true;
+                    enabled: !root.busy && pw.text != "";
+                    clicked => {
+                        root.unlock(pw.text);
+                    }
                 }
             }
         }
@@ -521,80 +551,294 @@ export component CreateDialog inherits Window {
     callback save-key;
     callback finish(bool);
     callback cancel;
-    VerticalLayout {
-        padding: 22px;
-        spacing: 10px;
-        if root.page == 0: VerticalLayout {
+    keys := DialogKeys {
+        escape => {
+            if root.page == 0 && !root.busy {
+                root.cancel();
+            }
+        }
+        VerticalLayout {
+            padding: 22px;
             spacing: 10px;
-            Title {
-                title: "Create a vault";
-                subtitle: "Files you put in the vault are encrypted on disk. It opens as a drive when unlocked.";
-            }
+            if root.page == 0: VerticalLayout {
+                spacing: 10px;
+                Title {
+                    title: "Create a vault";
+                    subtitle: "Files you put in the vault are encrypted on disk. It opens as a drive when unlocked.";
+                }
 
-            Label {
-                text: "Vault name";
-            }
+                Label {
+                    text: "Vault name";
+                }
 
-            LineEdit {
-                text <=> root.name;
-                enabled: !root.busy;
-            }
-
-            Label {
-                text: "Location";
-            }
-
-            HorizontalLayout {
-                spacing: 8px;
                 LineEdit {
-                    text <=> root.location;
+                    init => {
+                        self.focus();
+                    }
+                    accepted => {
+                        new-edit.focus();
+                    }
+                    text <=> root.name;
                     enabled: !root.busy;
                 }
 
-                Button {
-                    text: "Browse…";
+                Label {
+                    text: "Location";
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        text <=> root.location;
+                        enabled: !root.busy;
+                    }
+
+                    Button {
+                        text: "Browse…";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.browse();
+                        }
+                    }
+                }
+
+                Note {
+                    text: "The vault is created as a new folder named after the vault inside this location. It can live anywhere: another drive, a USB stick, or a synced folder.";
+                }
+
+                Label {
+                    text: "Password";
+                }
+
+                new-edit := LineEdit {
+                    accepted => {
+                        confirm-edit.focus();
+                    }
+                    input-type: InputType.password;
+                    text <=> root.password;
                     enabled: !root.busy;
-                    clicked => {
-                        root.browse();
+                    edited(text) => {
+                        root.password-edited(text);
+                    }
+                }
+
+                if root.strength != "": HorizontalLayout {
+                    spacing: 8px;
+                    for i in 4: Rectangle {
+                        height: 4px;
+                        border-radius: 2px;
+                        background: i < root.strength-level ? (root.strength-level <= 1 ? Theme.error : root.strength-level == 2 ? #c19c00 : Theme.success) : Theme.card-border;
+                    }
+                    Text {
+                        text: root.strength;
+                        font-size: 11px;
+                        opacity: 0.8;
+                    }
+                }
+                Label {
+                    text: "Confirm password";
+                }
+
+                confirm-edit := LineEdit {
+                    accepted => {
+                        if !root.busy {
+                            root.create(root.name, root.location, root.password, root.confirm);
+                        }
+                    }
+                    input-type: InputType.password;
+                    text <=> root.confirm;
+                    enabled: !root.busy;
+                }
+
+                if root.error != "": ErrorText {
+                    text: root.error;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    if root.busy: VerticalLayout {
+                        alignment: center;
+                        Spinner {
+                            width: 22px;
+                            height: 22px;
+                            indeterminate: true;
+                        }
+                    }
+                    Button {
+                        text: "Cancel";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.cancel();
+                        }
+                    }
+
+                    Button {
+                        text: "Create";
+                        primary: true;
+                        enabled: !root.busy;
+                        clicked => {
+                            root.create(root.name, root.location, root.password, root.confirm);
+                        }
                     }
                 }
             }
+            if root.page == 1: VerticalLayout {
+                spacing: 12px;
+                Title {
+                    title: "Save your recovery key";
+                    subtitle: "If you forget your password, this key is the only way back into your vault. Nobody, including us, can recover it for you.";
+                }
 
-            Note {
-                text: "The vault is created as a new folder named after the vault inside this location. It can live anywhere: another drive, a USB stick, or a synced folder.";
+                Rectangle {
+                    border-radius: 6px;
+                    background: Theme.card;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 4px;
+                        Text {
+                            text: root.key-line-1;
+                            font-family: "Consolas";
+                            font-size: 15px;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: root.key-line-2;
+                            font-family: "Consolas";
+                            font-size: 15px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    RowButton {
+                        text: "Copy";
+                        clicked => {
+                            root.copy-key();
+                        }
+                    }
+
+                    RowButton {
+                        text: "Save to a file…";
+                        clicked => {
+                            root.save-key();
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: root.key-note;
+                            font-size: 12px;
+                            color: Theme.success;
+                        }
+                    }
+                }
+
+                Note {
+                    text: "Keep it away from this computer: print it, or save it to a USB stick or a password manager.";
+                }
+
+                CheckBox {
+                    text: "I saved my recovery key somewhere safe";
+                    checked <=> root.saved;
+                }
+
+                CheckBox {
+                    text: "Unlock the vault now";
+                    checked <=> root.unlock-now;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: "Finish";
+                        primary: true;
+                        enabled: root.saved;
+                        clicked => {
+                            root.finish(root.unlock-now);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component RecoverDialog inherits Window {
+    title: "Reset password";
+    icon: @image-url("../assets/app.png");
+    width: 480px;
+    in property <string> vault-name;
+    in-out property <string> key;
+    in-out property <string> password;
+    in-out property <string> confirm;
+    in property <string> error;
+    in property <bool> busy;
+    callback reset(string, string, string);
+    callback cancel;
+    public function focus-first() {
+        key-edit.focus();
+    }
+    function submit() {
+        if !root.busy {
+            root.reset(root.key, root.password, root.confirm);
+        }
+    }
+    keys := DialogKeys {
+        escape => {
+            if !root.busy {
+                root.cancel();
+            }
+        }
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+            Title {
+                title: "Reset the password of “" + root.vault-name + "”";
+                subtitle: "Enter the recovery key you saved when you created the vault, then choose a new password.";
             }
 
             Label {
-                text: "Password";
+                text: "Recovery key";
             }
 
-            LineEdit {
+            key-edit := LineEdit {
+                accepted => {
+                    new-edit.focus();
+                }
+                text <=> root.key;
+                placeholder-text: "XXXX-XXXX-XXXX-…";
+                font-family: "Consolas";
+                enabled: !root.busy;
+            }
+
+            Label {
+                text: "New password";
+            }
+
+            new-edit := LineEdit {
+                accepted => {
+                    confirm-edit.focus();
+                }
                 input-type: InputType.password;
                 text <=> root.password;
                 enabled: !root.busy;
-                edited(text) => {
-                    root.password-edited(text);
-                }
             }
 
-            if root.strength != "": HorizontalLayout {
-                spacing: 8px;
-                for i in 4: Rectangle {
-                    height: 4px;
-                    border-radius: 2px;
-                    background: i < root.strength-level ? (root.strength-level <= 1 ? Theme.error : root.strength-level == 2 ? #c19c00 : Theme.success) : Theme.card-border;
-                }
-                Text {
-                    text: root.strength;
-                    font-size: 11px;
-                    opacity: 0.8;
-                }
-            }
             Label {
-                text: "Confirm password";
+                text: "Confirm new password";
             }
 
-            LineEdit {
+            confirm-edit := LineEdit {
+                accepted => {
+                    root.submit();
+                }
                 input-type: InputType.password;
                 text <=> root.confirm;
                 enabled: !root.busy;
@@ -623,181 +867,12 @@ export component CreateDialog inherits Window {
                 }
 
                 Button {
-                    text: "Create";
+                    text: "Reset password";
                     primary: true;
                     enabled: !root.busy;
                     clicked => {
-                        root.create(root.name, root.location, root.password, root.confirm);
+                        root.reset(root.key, root.password, root.confirm);
                     }
-                }
-            }
-        }
-        if root.page == 1: VerticalLayout {
-            spacing: 12px;
-            Title {
-                title: "Save your recovery key";
-                subtitle: "If you forget your password, this key is the only way back into your vault. Nobody, including us, can recover it for you.";
-            }
-
-            Rectangle {
-                border-radius: 6px;
-                background: Theme.card;
-                border-width: 1px;
-                border-color: Theme.card-border;
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 4px;
-                    Text {
-                        text: root.key-line-1;
-                        font-family: "Consolas";
-                        font-size: 15px;
-                        horizontal-alignment: center;
-                    }
-
-                    Text {
-                        text: root.key-line-2;
-                        font-family: "Consolas";
-                        font-size: 15px;
-                        horizontal-alignment: center;
-                    }
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-                RowButton {
-                    text: "Copy";
-                    clicked => {
-                        root.copy-key();
-                    }
-                }
-
-                RowButton {
-                    text: "Save to a file…";
-                    clicked => {
-                        root.save-key();
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    Text {
-                        text: root.key-note;
-                        font-size: 12px;
-                        color: Theme.success;
-                    }
-                }
-            }
-
-            Note {
-                text: "Keep it away from this computer: print it, or save it to a USB stick or a password manager.";
-            }
-
-            CheckBox {
-                text: "I saved my recovery key somewhere safe";
-                checked <=> root.saved;
-            }
-
-            CheckBox {
-                text: "Unlock the vault now";
-                checked <=> root.unlock-now;
-            }
-
-            HorizontalLayout {
-                alignment: end;
-                Button {
-                    text: "Finish";
-                    primary: true;
-                    enabled: root.saved;
-                    clicked => {
-                        root.finish(root.unlock-now);
-                    }
-                }
-            }
-        }
-    }
-}
-
-export component RecoverDialog inherits Window {
-    title: "Reset password";
-    icon: @image-url("../assets/app.png");
-    width: 480px;
-    in property <string> vault-name;
-    in-out property <string> key;
-    in-out property <string> password;
-    in-out property <string> confirm;
-    in property <string> error;
-    in property <bool> busy;
-    callback reset(string, string, string);
-    callback cancel;
-    VerticalLayout {
-        padding: 22px;
-        spacing: 10px;
-        Title {
-            title: "Reset the password of “" + root.vault-name + "”";
-            subtitle: "Enter the recovery key you saved when you created the vault, then choose a new password.";
-        }
-
-        Label {
-            text: "Recovery key";
-        }
-
-        LineEdit {
-            text <=> root.key;
-            placeholder-text: "XXXX-XXXX-XXXX-…";
-            font-family: "Consolas";
-            enabled: !root.busy;
-        }
-
-        Label {
-            text: "New password";
-        }
-
-        LineEdit {
-            input-type: InputType.password;
-            text <=> root.password;
-            enabled: !root.busy;
-        }
-
-        Label {
-            text: "Confirm new password";
-        }
-
-        LineEdit {
-            input-type: InputType.password;
-            text <=> root.confirm;
-            enabled: !root.busy;
-        }
-
-        if root.error != "": ErrorText {
-            text: root.error;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            if root.busy: VerticalLayout {
-                alignment: center;
-                Spinner {
-                    width: 22px;
-                    height: 22px;
-                    indeterminate: true;
-                }
-            }
-            Button {
-                text: "Cancel";
-                enabled: !root.busy;
-                clicked => {
-                    root.cancel();
-                }
-            }
-
-            Button {
-                text: "Reset password";
-                primary: true;
-                enabled: !root.busy;
-                clicked => {
-                    root.reset(root.key, root.password, root.confirm);
                 }
             }
         }
@@ -816,72 +891,96 @@ export component PasswordDialog inherits Window {
     in property <bool> busy;
     callback change(string, string, string);
     callback cancel;
-    VerticalLayout {
-        padding: 22px;
-        spacing: 10px;
-        Title {
-            title: "Change the password of “" + root.vault-name + "”";
-            subtitle: "Your files are not re-encrypted, and your recovery key stays the same.";
+    public function focus-first() {
+        current-edit.focus();
+    }
+    function submit() {
+        if !root.busy {
+            root.change(root.current, root.password, root.confirm);
         }
-
-        Label {
-            text: "Current password";
-        }
-
-        LineEdit {
-            input-type: InputType.password;
-            text <=> root.current;
-            enabled: !root.busy;
-        }
-
-        Label {
-            text: "New password";
-        }
-
-        LineEdit {
-            input-type: InputType.password;
-            text <=> root.password;
-            enabled: !root.busy;
-        }
-
-        Label {
-            text: "Confirm new password";
-        }
-
-        LineEdit {
-            input-type: InputType.password;
-            text <=> root.confirm;
-            enabled: !root.busy;
-        }
-
-        if root.error != "": ErrorText {
-            text: root.error;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            if root.busy: VerticalLayout {
-                alignment: center;
-                Spinner {
-                    width: 22px;
-                    height: 22px;
-                    indeterminate: true;
-                }
+    }
+    keys := DialogKeys {
+        escape => {
+            if !root.busy {
+                root.cancel();
             }
-            Button {
-                text: "Cancel";
-                enabled: !root.busy;
-                clicked => {
-                    root.cancel();
-                }
+        }
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+            Title {
+                title: "Change the password of “" + root.vault-name + "”";
+                subtitle: "Your files are not re-encrypted, and your recovery key stays the same.";
             }
 
-            Button {
-                text: "Change password";
-                primary: true;
+            Label {
+                text: "Current password";
+            }
+
+            current-edit := LineEdit {
+                accepted => {
+                    new-edit.focus();
+                }
+                input-type: InputType.password;
+                text <=> root.current;
                 enabled: !root.busy;
-                clicked => {
-                    root.change(root.current, root.password, root.confirm);
+            }
+
+            Label {
+                text: "New password";
+            }
+
+            new-edit := LineEdit {
+                accepted => {
+                    confirm-edit.focus();
+                }
+                input-type: InputType.password;
+                text <=> root.password;
+                enabled: !root.busy;
+            }
+
+            Label {
+                text: "Confirm new password";
+            }
+
+            confirm-edit := LineEdit {
+                accepted => {
+                    root.submit();
+                }
+                input-type: InputType.password;
+                text <=> root.confirm;
+                enabled: !root.busy;
+            }
+
+            if root.error != "": ErrorText {
+                text: root.error;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.busy: VerticalLayout {
+                    alignment: center;
+                    Spinner {
+                        width: 22px;
+                        height: 22px;
+                        indeterminate: true;
+                    }
+                }
+                Button {
+                    text: "Cancel";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+
+                Button {
+                    text: "Change password";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.change(root.current, root.password, root.confirm);
+                    }
                 }
             }
         }
@@ -891,6 +990,7 @@ export component PasswordDialog inherits Window {
 export component SettingsDialog inherits Window {
     title: "File Locker settings";
     icon: @image-url("../assets/app.png");
+    forward-focus: keys;
     width: 480px;
     in-out property <bool> lock-on-sleep;
     in-out property <bool> lock-on-windows-lock;
@@ -904,122 +1004,128 @@ export component SettingsDialog inherits Window {
     callback save;
     callback cancel;
     callback about;
-    VerticalLayout {
-        padding: 22px;
-        spacing: 10px;
-        Title {
-            title: "Settings";
+    keys := DialogKeys {
+        escape => {
+            root.cancel();
         }
-
-        Text {
-            text: "Lock all vaults automatically";
-            font-weight: 600;
-        }
-
-        Switch {
-            text: "When the PC goes to sleep or hibernates";
-            checked <=> root.lock-on-sleep;
-        }
-
-        Switch {
-            text: "When Windows is locked (Win+L, or the lock screen)";
-            checked <=> root.lock-on-windows-lock;
-        }
-
-        HorizontalLayout {
+        VerticalLayout {
+            padding: 22px;
             spacing: 10px;
+            Title {
+                title: "Settings";
+            }
+
+            Text {
+                text: "Lock all vaults automatically";
+                font-weight: 600;
+            }
+
             Switch {
-                text: "After the PC is idle for";
-                checked <=> root.idle-enabled;
+                text: "When the PC goes to sleep or hibernates";
+                checked <=> root.lock-on-sleep;
             }
 
-            SpinBox {
-                width: 110px;
-                minimum: 1;
-                maximum: 240;
-                value <=> root.idle-minutes;
-                enabled: root.idle-enabled;
+            Switch {
+                text: "When Windows is locked (Win+L, or the lock screen)";
+                checked <=> root.lock-on-windows-lock;
             }
 
-            VerticalLayout {
-                alignment: center;
-                Text {
-                    text: "minutes";
+            HorizontalLayout {
+                spacing: 10px;
+                Switch {
+                    text: "After the PC is idle for";
+                    checked <=> root.idle-enabled;
                 }
+
+                SpinBox {
+                    width: 110px;
+                    minimum: 1;
+                    maximum: 240;
+                    value <=> root.idle-minutes;
+                    enabled: root.idle-enabled;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "minutes";
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+
+            Switch {
+                text: "With the shortcut Ctrl+Alt+L";
+                checked <=> root.hotkey;
             }
 
             Rectangle {
-                horizontal-stretch: 1;
-            }
-        }
-
-        Switch {
-            text: "With the shortcut Ctrl+Alt+L";
-            checked <=> root.hotkey;
-        }
-
-        Rectangle {
-            height: 6px;
-        }
-
-        Text {
-            text: "General";
-            font-weight: 600;
-        }
-
-        Switch {
-            text: "Open the drive in Explorer after unlocking";
-            checked <=> root.open-explorer;
-        }
-
-        Switch {
-            text: "Start File Locker when I sign in to Windows";
-            checked <=> root.start-with-windows;
-        }
-
-        Rectangle {
-            height: 6px;
-        }
-
-        HorizontalLayout {
-            spacing: 12px;
-            Note {
-                text: "File Locker " + root.version + " · " + root.winfsp;
+                height: 6px;
             }
 
-            Link {
-                text: "About File Locker";
-                clicked => {
-                    root.about();
+            Text {
+                text: "General";
+                font-weight: 600;
+            }
+
+            Switch {
+                text: "Open the drive in Explorer after unlocking";
+                checked <=> root.open-explorer;
+            }
+
+            Switch {
+                text: "Start File Locker when I sign in to Windows";
+                checked <=> root.start-with-windows;
+            }
+
+            Rectangle {
+                height: 6px;
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                Note {
+                    text: "File Locker " + root.version + " · " + root.winfsp;
                 }
-            }
-        }
 
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            Button {
-                text: "Cancel";
-                clicked => {
-                    root.cancel();
+                Link {
+                    text: "About File Locker";
+                    clicked => {
+                        root.about();
+                    }
                 }
             }
 
-            Button {
-                text: "Save";
-                primary: true;
-                clicked => {
-                    root.save();
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+
+                Button {
+                    text: "Save";
+                    primary: true;
+                    clicked => {
+                        root.save();
+                    }
                 }
             }
-        }
 
+        }
     }
 }
 
 export component MoveDialog inherits Window {
     title: "Move into vault";
     icon: @image-url("../assets/app.png");
+    forward-focus: keys;
     width: 500px;
     // One item name per line, and the folder they come from.
     in property <string> sources;
@@ -1035,101 +1141,108 @@ export component MoveDialog inherits Window {
     callback move(int);
     callback cancel;
     callback dismiss;
-    VerticalLayout {
-        padding: 22px;
-        spacing: 10px;
-        Title {
-            title: root.source-count == 1 ? "Move 1 item into a vault" : "Move " + root.source-count + " items into a vault";
-            subtitle: "Items are copied into the vault, checked, and then deleted from where they are now.";
+    keys := DialogKeys {
+        escape => {
+            if root.state != 1 {
+                root.dismiss();
+            }
         }
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+            Title {
+                title: root.source-count == 1 ? "Move 1 item into a vault" : "Move " + root.source-count + " items into a vault";
+                subtitle: "Items are copied into the vault, checked, and then deleted from where they are now.";
+            }
 
-        Rectangle {
-            border-radius: 6px;
-            background: Theme.card;
-            border-width: 1px;
-            border-color: Theme.card-border;
-            height: 104px;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
+            Rectangle {
+                border-radius: 6px;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                height: 104px;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+                    Text {
+                        text: root.sources;
+                        font-size: 13px;
+                        overflow: elide;
+                        vertical-stretch: 1;
+                    }
+
+                    Text {
+                        text: root.from;
+                        font-size: 11px;
+                        opacity: 0.6;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            Label {
+                text: "Vault";
+            }
+
+            ComboBox {
+                model: root.vault-names;
+                current-index <=> root.vault-index;
+                enabled: root.state == 0;
+            }
+
+            Note {
+                height: 36px;
+                text: "Deleted originals can sometimes be recovered with special tools, especially on SSDs. Create sensitive files inside the vault when you can.";
+            }
+
+            ProgressIndicator {
+                progress: root.progress;
+                opacity: root.state == 0 ? 0 : 1;
+            }
+
+            Rectangle {
+                height: 52px;
                 Text {
-                    text: root.sources;
-                    font-size: 13px;
+                    width: 100%;
+                    height: 100%;
+                    text: root.status;
+                    wrap: word-wrap;
                     overflow: elide;
-                    vertical-stretch: 1;
-                }
-
-                Text {
-                    text: root.from;
-                    font-size: 11px;
-                    opacity: 0.6;
-                    overflow: elide;
+                    vertical-alignment: top;
+                    font-size: 12px;
+                    color: root.status-is-error ? Theme.error : Palette.foreground;
                 }
             }
-        }
 
-        Label {
-            text: "Vault";
-        }
-
-        ComboBox {
-            model: root.vault-names;
-            current-index <=> root.vault-index;
-            enabled: root.state == 0;
-        }
-
-        Note {
-            height: 36px;
-            text: "Deleted originals can sometimes be recovered with special tools, especially on SSDs. Create sensitive files inside the vault when you can.";
-        }
-
-        ProgressIndicator {
-            progress: root.progress;
-            opacity: root.state == 0 ? 0 : 1;
-        }
-
-        Rectangle {
-            height: 52px;
-            Text {
-                width: 100%;
-                height: 100%;
-                text: root.status;
-                wrap: word-wrap;
-                overflow: elide;
-                vertical-alignment: top;
-                font-size: 12px;
-                color: root.status-is-error ? Theme.error : Palette.foreground;
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            if root.state == 0: Button {
-                text: "Cancel";
-                clicked => {
-                    root.dismiss();
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.state == 0: Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.dismiss();
+                    }
                 }
-            }
-            if root.state == 0: Button {
-                text: "Move";
-                primary: true;
-                enabled: root.vault-names.length > 0 && root.source-count > 0;
-                clicked => {
-                    root.move(root.vault-index);
+                if root.state == 0: Button {
+                    text: "Move";
+                    primary: true;
+                    enabled: root.vault-names.length > 0 && root.source-count > 0;
+                    clicked => {
+                        root.move(root.vault-index);
+                    }
                 }
-            }
-            if root.state == 1: Button {
-                text: "Stop";
-                clicked => {
-                    root.cancel();
+                if root.state == 1: Button {
+                    text: "Stop";
+                    clicked => {
+                        root.cancel();
+                    }
                 }
-            }
-            if root.state == 2: Button {
-                text: "Close";
-                primary: true;
-                clicked => {
-                    root.dismiss();
+                if root.state == 2: Button {
+                    text: "Close";
+                    primary: true;
+                    clicked => {
+                        root.dismiss();
+                    }
                 }
             }
         }
@@ -1139,36 +1252,42 @@ export component MoveDialog inherits Window {
 export component AboutDialog inherits Window {
     title: "About File Locker";
     icon: @image-url("../assets/app.png");
+    forward-focus: keys;
     width: 460px;
     in property <string> version;
     callback dismiss;
-    VerticalLayout {
-        padding: 22px;
-        spacing: 12px;
-        Title {
-            title: "File Locker " + root.version;
-            subtitle: "Encrypted folder vaults for Windows. Files are encrypted on disk with AES-256 and open as a drive only while unlocked.";
+    keys := DialogKeys {
+        escape => {
+            root.dismiss();
         }
-
-        Note {
-            text: "Uses WinFsp, the Windows File System Proxy (winfsp.dev), © Bill Zissimopoulos, licensed under GPLv3 with the FLOSS exception.";
-        }
-
-        HorizontalLayout {
-            alignment: center;
-            AboutSlint {
-                width: 220px;
-                height: 120px;
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+            Title {
+                title: "File Locker " + root.version;
+                subtitle: "Encrypted folder vaults for Windows. Files are encrypted on disk with AES-256 and open as a drive only while unlocked.";
             }
-        }
 
-        HorizontalLayout {
-            alignment: end;
-            Button {
-                text: "Close";
-                primary: true;
-                clicked => {
-                    root.dismiss();
+            Note {
+                text: "Uses WinFsp, the Windows File System Proxy (winfsp.dev), © Bill Zissimopoulos, licensed under GPLv3 with the FLOSS exception.";
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                AboutSlint {
+                    width: 220px;
+                    height: 120px;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                Button {
+                    text: "Close";
+                    primary: true;
+                    clicked => {
+                        root.dismiss();
+                    }
                 }
             }
         }
