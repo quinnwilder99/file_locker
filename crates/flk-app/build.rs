@@ -6,6 +6,13 @@ fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets");
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let rc = std::fs::read_to_string("app.rc").expect("read app.rc");
+    let numbers = format!("{},0", version.replace('.', ","));
+    assert!(
+        rc.matches(&version).count() == 2 && rc.matches(&numbers).count() == 2,
+        "app.rc does not say version {version}"
+    );
     embed_resource::compile("app.rc", embed_resource::NONE)
         .manifest_optional()
         .expect("compile app.rc");

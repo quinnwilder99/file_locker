@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use super::care::{copy_times, OnProgress, Problem, Progress, Survey, Watched, STORAGE};
 use super::{password_slot, recovery_slot, remove_storage, DirRef, Entry, EntryKind, Node, Vault};
-use crate::config::VaultConfig;
+use crate::config::{VaultConfig, BACKUP_FILE, CONFIG_FILE};
 use crate::content::Sealer;
 use crate::fs_util::{read_small, write_atomic, write_atomic_with};
 use crate::in_use::{Marker, Use};
@@ -133,6 +133,12 @@ impl RekeyInfo {
     }
 }
 
+/// Whether a replacement of the keys is unfinished, so that the spare
+/// `vault.json` may hold keys other than the current ones.
+pub(super) fn is_pending(root: &Path) -> bool {
+    RekeyInfo::read(root).pending.is_some()
+}
+
 fn storage_path(root: &Path, name: &str) -> PathBuf {
     root.join(STORAGE).join(&name[..2]).join(&name[3..])
 }
@@ -192,8 +198,10 @@ impl Vault {
             return Err(Error::InUse);
         }
         // `vault.json` may have changed since this vault was opened.
-        let on_disk = VaultConfig::load(&self.root)?;
-        if on_disk.to_json() != self.config.to_json() {
+        let is_ours = |file: &str| {
+            VaultConfig::read(&self.root, file).is_ok_and(|c| c.to_json() == self.config.to_json())
+        };
+        if !is_ours(CONFIG_FILE) && (is_pending(&self.root) || !is_ours(BACKUP_FILE)) {
             return Err(Error::InUse);
         }
 

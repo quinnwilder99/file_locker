@@ -124,3 +124,41 @@ fn check_and_backup() {
     ok(&["export", "b", "out"], "");
     assert_eq!(fs::read(dir.join("out/src/b.bin")).unwrap(), big);
 }
+
+#[test]
+fn doubts_and_omissions_are_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    assert!(flk(dir, &["create", "v"]).0);
+    fs::create_dir(dir.join("other")).unwrap();
+    fs::write(dir.join("Plan.txt"), "upper").unwrap();
+    fs::write(dir.join("other/plan.txt"), "lower").unwrap();
+    for file in ["Plan.txt", "other/plan.txt"] {
+        let (ok, text) = flk(dir, &["import", "v", file]);
+        assert!(ok, "{text}");
+    }
+    let (ok, text) = flk(dir, &["export", "v", "out"]);
+    assert!(!ok && text.contains("/plan.txt: another item has the same name"));
+    assert_eq!(
+        fs::read_to_string(dir.join("out/Plan.txt")).unwrap(),
+        "upper"
+    );
+
+    // Damage in the password entry of vault.json: the spare still opens it.
+    let (ok, text) = flk(dir, &["ls", "v"]);
+    assert!(ok && !text.contains("Warning"), "{text}");
+    let config = dir.join("v/vault.json");
+    let json = fs::read_to_string(&config).unwrap();
+    let at = json.find("wrapped_key").unwrap() + "wrapped_key\": \"".len();
+    let other = if &json[at..=at] == "A" { "B" } else { "A" };
+    fs::write(
+        &config,
+        format!("{}{other}{}", &json[..at], &json[at + 1..]),
+    )
+    .unwrap();
+    let (ok, text) = flk(dir, &["ls", "v"]);
+    assert!(ok && text.contains("Warning"), "{text}");
+    assert!(flk(dir, &["new-recovery-key", "v"]).0);
+    let (ok, text) = flk(dir, &["ls", "v"]);
+    assert!(ok && !text.contains("Warning"), "{text}");
+}

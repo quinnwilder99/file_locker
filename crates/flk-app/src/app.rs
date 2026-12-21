@@ -48,6 +48,7 @@ struct Unlocked {
     drive: String,
     root: PathBuf,
     name: String,
+    keys_in_doubt: bool,
 }
 
 pub struct App {
@@ -282,6 +283,12 @@ impl App {
         })
     }
 
+    /// Whether an unlocked vault's password or recovery key may be damaged.
+    pub fn keys_in_doubt(&self, path: &Path) -> bool {
+        let unlocked = self.unlocked.lock().unwrap();
+        unlocked.get(&key(path)).is_some_and(|u| u.keys_in_doubt)
+    }
+
     /// Pass this to [`mount_vault`](Self::mount_vault), read before the slow
     /// work that leads up to it.
     pub fn lock_epoch(&self) -> u64 {
@@ -310,6 +317,10 @@ impl App {
             .filter(|d| crate::system::drive_letter_free(d))
             .or_else(flk_mount::free_drive_letter)
             .ok_or("There is no free drive letter for the vault.")?;
+        let keys_in_doubt = vault.keys_in_doubt();
+        if keys_in_doubt {
+            log::warn!("the two copies of vault.json differ in {}", path.display());
+        }
         let mount = flk_mount::mount(vault, &drive).map_err(|e| match e {
             MountError::WinFspMissing => WINFSP_MISSING.to_string(),
             MountError::Failed(why) => format!("The vault could not be opened as a drive ({why})."),
@@ -330,6 +341,7 @@ impl App {
                     drive: drive.clone(),
                     root: entry.path.clone(),
                     name: entry.name.clone(),
+                    keys_in_doubt,
                 },
             );
         }
@@ -757,6 +769,7 @@ pub fn friendly(error: &Error) -> String {
             "This vault was made by a newer version of File Locker. Update File Locker to open it."
                 .into()
         }
+        Error::InvalidKdf(_) => "The vault's password settings are damaged. Restore the vault from a backup.".into(),
         Error::Corrupt(_) | Error::Integrity(_) => format!("The vault is damaged: {error}."),
         Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
             "There is not enough free memory to open the vault. Close other programs and try again."
@@ -773,6 +786,41 @@ mod tests {
 
     fn app(dir: &Path) -> Arc<App> {
         App::new(dir.join("settings"), Box::new(|| {}))
+    }
+
+    #[test]
+    fn a_damaged_key_entry_is_noticed_when_unlocking() {
+        if !flk_mount::winfsp_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let root = tmp.path().join("v");
+        let kdf = vault_core::KdfParams {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        };
+        drop(Vault::create(&root, b"password", kdf).unwrap());
+        let go = AtomicBool::new(false);
+        app.unlock(&root, b"password", &go).unwrap();
+        assert!(!app.keys_in_doubt(&root));
+        app.lock_all(true).unwrap();
+        assert!(!app.keys_in_doubt(&root));
+
+        let config = root.join("vault.json");
+        let json = fs::read_to_string(&config).unwrap();
+        let start = "wrapped_key\": \"";
+        let at = json.find(start).unwrap() + start.len();
+        let other = if &json[at..=at] == "A" { "B" } else { "A" };
+        fs::write(
+            &config,
+            format!("{}{other}{}", &json[..at], &json[at + 1..]),
+        )
+        .unwrap();
+        app.unlock(&root, b"password", &go).unwrap();
+        assert!(app.keys_in_doubt(&root));
+        app.lock_all(true).unwrap();
     }
 
     #[test]

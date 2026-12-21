@@ -152,11 +152,19 @@ fn names_from_a_strangers_vault_stay_inside_the_export_folder() {
         let journals = tmp.path().join("v").join(JOURNAL_DIR);
         drop(VaultFile::create(&vault.keys.content, &node.contents(), &journals).unwrap());
         assert!(vault.list("/").unwrap().iter().any(|e| e.name == *name));
-        for from in ["/", &path] {
-            let out = tmp.path().join(format!("out{i}{}", from.len()));
-            let result = vault.export(from, &out);
-            assert!(matches!(result, Err(Error::InvalidName(_))), "{name}");
-        }
+        let one = vault.export(&path, &tmp.path().join(format!("one{i}")));
+        assert!(matches!(one, Err(Error::InvalidName(_))), "{name}");
+        // Everything else is exported.
+        let all = vault
+            .export("/", &tmp.path().join(format!("all{i}")))
+            .unwrap();
+        assert_eq!(all.files, 4);
+        assert_eq!(all.not_exported.len(), 1);
+        assert_eq!(all.not_exported[0].path, path);
+        // What the drive hides, Check tells.
+        let check = vault.check_contents(&mut |_| true).unwrap();
+        let told: Vec<&String> = check.problems.iter().map(|p| &p.path).collect();
+        assert_eq!(told, if i < never.len() { vec![&path] } else { vec![] });
         // It can still be renamed, and deleted.
         vault.rename(&path, "/harmless").unwrap();
         vault.remove("/harmless").unwrap();
@@ -170,8 +178,13 @@ fn names_that_differ_only_by_case_do_not_overwrite_each_other() {
     let tmp = tempfile::tempdir().unwrap();
     let vault = small_vault(&tmp.path().join("v"));
     vault.create_file("/Docs/A").unwrap();
-    let result = vault.export("/", &tmp.path().join("out"));
-    assert!(matches!(result, Err(Error::AlreadyExists(_))));
+    write(&vault, "/Docs/A", b"upper").unwrap();
+    let out = tmp.path().join("out");
+    let stats = vault.export("/", &out).unwrap();
+    assert_eq!(stats.files, 4);
+    let left_out: Vec<&str> = stats.not_exported.iter().map(|p| &p.path[..]).collect();
+    assert_eq!(left_out, ["/Docs/a"]);
+    assert_eq!(fs::read(out.join("Docs/A")).unwrap(), b"upper");
 }
 
 /// Makes `link` a junction to `target`; unlike symbolic links, anyone may.
@@ -268,18 +281,10 @@ fn a_damaged_key_slot_does_not_spoil_the_backup() {
     vault.back_up(&dest, &mut |_| true).unwrap();
     // One wrong byte in the recovery slot; the password still works, so
     // nothing seems wrong.
-    let path = root.join(CONFIG_FILE);
-    let good = fs::read(&path).unwrap();
-    let mut json: serde_json::Value = serde_json::from_slice(&good).unwrap();
-    let slot = json["slots"].as_array_mut().unwrap().last_mut().unwrap();
-    let key = slot["wrapped_key"].as_str().unwrap();
-    let first = if key.starts_with('A') { "B" } else { "A" };
-    slot["wrapped_key"] = format!("{first}{}", &key[1..]).into();
-    fs::write(&path, json.to_string()).unwrap();
+    spoil_slot(&root.join(CONFIG_FILE), "recovery");
     drop(vault);
 
     let mut vault = Vault::unlock(&root, PASSWORD).unwrap();
-    assert!(Vault::unlock_with_recovery_key(&root, &recovery).is_err());
     assert_eq!(
         vault.check_contents(&mut |_| true).unwrap().problems.len(),
         1
@@ -301,6 +306,92 @@ fn a_damaged_key_slot_does_not_spoil_the_backup() {
         Vault::unlock_with_recovery_key(folder, &recovery).unwrap();
         Vault::unlock(folder, PASSWORD).unwrap();
     }
+}
+
+/// Changes one letter of a wrapped key in `file`, which stays valid JSON.
+fn spoil_slot(file: &Path, kind: &str) {
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    let slots = json["slots"].as_array_mut().unwrap();
+    let slot = slots.iter_mut().find(|s| s["kind"] == kind).unwrap();
+    let key = slot["wrapped_key"].as_str().unwrap();
+    let first = if key.starts_with('A') { "B" } else { "A" };
+    slot["wrapped_key"] = format!("{first}{}", &key[1..]).into();
+    fs::write(file, json.to_string()).unwrap();
+}
+
+#[test]
+fn a_damaged_key_slot_is_bridged_by_the_spare_copy() {
+    for (kind, file) in [
+        ("password", CONFIG_FILE),
+        ("recovery", CONFIG_FILE),
+        ("password", BACKUP_FILE),
+        ("recovery", BACKUP_FILE),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, dest) = (tmp.path().join("v"), tmp.path().join("b"));
+        let (vault, recovery) = Vault::create(&root, PASSWORD, KDF).unwrap();
+        assert!(!vault.keys_in_doubt());
+        drop(vault);
+        spoil_slot(&root.join(file), kind);
+        assert!(matches!(
+            Vault::unlock(&root, b"other"),
+            Err(Error::WrongPassword)
+        ));
+        let by_key = Vault::unlock_with_recovery_key(&root, &recovery).unwrap();
+        assert!(by_key.keys_in_doubt());
+        drop(by_key);
+        let mut vault = Vault::unlock(&root, PASSWORD).unwrap();
+        assert!(vault.keys_in_doubt());
+        // A first backup gets the copy that is known to open.
+        vault.back_up(&dest, &mut |_| true).unwrap();
+        Vault::unlock(&dest, PASSWORD).unwrap();
+        // Both ways to put it right.
+        if kind == "password" {
+            vault.replace_recovery_key().unwrap();
+        } else {
+            let report = vault.replace_keys(PASSWORD, &mut |_| true).unwrap();
+            assert!(report.recovery.is_some());
+        }
+        assert!(!vault.keys_in_doubt());
+        drop(vault);
+        assert!(!Vault::unlock(&root, PASSWORD).unwrap().keys_in_doubt());
+    }
+}
+
+#[test]
+fn impossible_password_settings_are_replaced_by_the_spare_copy() {
+    for (field, value) in [
+        ("iterations", 0),
+        ("iterations", u32::MAX),
+        ("memory_kib", 0),
+        ("memory_kib", u32::MAX),
+        ("parallelism", 0),
+        ("parallelism", 1000),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        drop(small_vault(tmp.path()));
+        let path = tmp.path().join(CONFIG_FILE);
+        let good = fs::read(&path).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        json["kdf"][field] = value.into();
+        fs::write(&path, json.to_string()).unwrap();
+        let vault = Vault::unlock(tmp.path(), PASSWORD).unwrap();
+        let check = vault.check_contents(&mut |_| true).unwrap();
+        assert!(check.problems.is_empty() && check.repaired.len() == 1);
+        assert_eq!(fs::read(&path).unwrap(), good);
+    }
+    // Each allowed by itself, but together minutes of work.
+    let slow = KdfParams {
+        memory_kib: 4 << 20,
+        iterations: 64,
+        parallelism: 4,
+    };
+    assert!(slow.validate().is_err());
+    let most = KdfParams {
+        iterations: 32,
+        ..KdfParams::DEFAULT
+    };
+    assert!(most.validate().is_ok());
 }
 
 #[test]

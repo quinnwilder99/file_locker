@@ -79,7 +79,45 @@ impl VaultConfig {
         if config.version != FORMAT_VERSION {
             return Err(Error::UnsupportedVersion(config.version));
         }
+        config
+            .check_plausible()
+            .map_err(|why| Error::Corrupt(format!("{file}: {why}")))?;
         Ok(config)
+    }
+
+    /// Catches damage that is still valid JSON.
+    fn check_plausible(&self) -> Result<(), &'static str> {
+        if self.kdf.validate().is_err() {
+            return Err("the password settings are not possible");
+        }
+        for kind in [SlotKind::Password, SlotKind::Recovery] {
+            if self.slots.iter().filter(|s| s.kind == kind).count() != 1 {
+                return Err("a key entry is missing or doubled");
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the vault with either copy of `vault.json`. One of them may have a
+    /// damaged key entry that only trying it reveals.
+    pub(crate) fn open_either(
+        root: &Path,
+        try_spare: bool,
+        open: impl Fn(&Self) -> Result<MasterKey>,
+    ) -> Result<(Self, MasterKey)> {
+        let config = Self::load(root)?;
+        let error = match open(&config) {
+            Ok(master) => return Ok((config, master)),
+            Err(e @ (Error::WrongPassword | Error::WrongRecoveryKey)) => e,
+            Err(e) => return Err(e),
+        };
+        match Self::read(root, BACKUP_FILE) {
+            Ok(spare) if try_spare && spare.to_json() != config.to_json() => match open(&spare) {
+                Ok(master) => Ok((spare, master)),
+                Err(_) => Err(error),
+            },
+            _ => Err(error),
+        }
     }
 
     /// Writes the backup first, then the main file, each atomically.

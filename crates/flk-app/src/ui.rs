@@ -456,6 +456,12 @@ fn wire_unlock(ui: &Rc<Ui>) {
             ui.state.borrow_mut().unlock_cancel = cancel.clone();
             spawn(move || {
                 let result = app.unlock(&path, password.as_bytes(), &cancel);
+                if result.is_ok() && app.keys_in_doubt(&path) {
+                    crate::shell::notify(
+                        "This vault needs attention",
+                        "Part of what your password and recovery key open is damaged. Your files are fine, but lock the vault and choose “Replace keys…” in its ••• menu soon.",
+                    );
+                }
                 post(move |ui| {
                     if !cancel.load(Ordering::SeqCst) {
                         finish_unlock(ui, result);

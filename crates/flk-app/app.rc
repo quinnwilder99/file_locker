@@ -8,8 +8,8 @@
 1 24 "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEFLAGSMASK 0x3f
 FILEOS 0x40004
 FILETYPE 0x1
@@ -20,11 +20,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "File Locker"
             VALUE "FileDescription", "File Locker"
-            VALUE "FileVersion", "0.1.0"
+            VALUE "FileVersion", "0.2.0"
             VALUE "InternalName", "FileLocker"
             VALUE "OriginalFilename", "FileLocker.exe"
             VALUE "ProductName", "File Locker"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "0.2.0"
         END
     END
     BLOCK "VarFileInfo"

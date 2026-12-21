@@ -64,7 +64,8 @@ impl KdfParams {
         let ok = (1..=16).contains(&self.parallelism)
             && (1..=64).contains(&self.iterations)
             && self.memory_kib >= 8 * self.parallelism
-            && self.memory_kib <= 4 * 1024 * 1024;
+            && self.memory_kib <= 4 * 1024 * 1024
+            && u64::from(self.memory_kib) * u64::from(self.iterations) <= MAX_WORK;
         if ok {
             Ok(())
         } else {
@@ -72,6 +73,10 @@ impl KdfParams {
         }
     }
 }
+
+/// Memory (KiB) times passes: twice the most that [`KdfParams::calibrate`]
+/// arrives at, so that no `vault.json` keeps a PC busy for minutes.
+const MAX_WORK: u64 = 16 << 20;
 
 pub(crate) struct MasterKey(SecretBytes<MASTER_KEY_LEN>);
 

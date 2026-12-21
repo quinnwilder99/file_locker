@@ -176,7 +176,15 @@ fn run(cli: Cli) -> Result<()> {
                 .export(&from, &dest)
                 .with_context(|| format!("exporting to {}", dest.display()))?;
             report("Exported", &stats);
-            Ok(())
+            if stats.not_exported.is_empty() {
+                return Ok(());
+            }
+            println!("Not exported (rename with `flk mv`):");
+            print_problems(&stats.not_exported);
+            bail!(
+                "not everything was exported: {} left out",
+                stats.not_exported.len()
+            )
         }
         Command::Ls {
             vault,
@@ -325,8 +333,12 @@ fn mount(path: &Path, drive: Option<String>, open: bool, input: &SecretInput) ->
 fn unlock(path: &Path, input: &SecretInput) -> Result<Vault> {
     let password = input.secret("Password: ")?;
     eprintln!("Unlocking...");
-    Vault::unlock(path, password.as_bytes())
-        .with_context(|| format!("unlocking {}", path.display()))
+    let vault = Vault::unlock(path, password.as_bytes())
+        .with_context(|| format!("unlocking {}", path.display()))?;
+    if vault.keys_in_doubt() {
+        eprintln!("Warning: the two copies of the vault's key file differ, so one is damaged. Set a new recovery key soon: flk new-recovery-key");
+    }
+    Ok(vault)
 }
 
 fn print_tree(vault: &Vault, path: &str, recursive: bool) -> Result<()> {

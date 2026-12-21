@@ -80,6 +80,8 @@ pub struct Stats {
     pub bytes: u64,
     /// Symlinks, junctions and other non-regular entries that were not imported.
     pub skipped: Vec<PathBuf>,
+    /// What could not be exported because of its name; everything else was.
+    pub not_exported: Vec<care::Problem>,
 }
 
 /// An unlocked vault. Keys are zeroized when it is dropped.
@@ -205,14 +207,16 @@ impl Vault {
     }
 
     pub fn unlock(root: &Path, password: &[u8]) -> Result<Vault> {
-        let config = VaultConfig::load(root)?;
-        let master = config.open_with_password(password)?;
+        let (config, master) = VaultConfig::open_either(root, !rekey::is_pending(root), |c| {
+            c.open_with_password(password)
+        })?;
         Self::open_existing(root, config, master)
     }
 
     pub fn unlock_with_recovery_key(root: &Path, recovery: &RecoveryKey) -> Result<Vault> {
-        let config = VaultConfig::load(root)?;
-        let master = config.open_with_recovery_key(recovery)?;
+        let (config, master) = VaultConfig::open_either(root, !rekey::is_pending(root), |c| {
+            c.open_with_recovery_key(recovery)
+        })?;
         let mut vault = Self::open_existing(root, config, master)?;
         vault.kdf_is_genuine = false;
         Ok(vault)
@@ -491,7 +495,8 @@ impl Vault {
 
     /// Decrypts the vault file or folder `path` into `dest`, which must be
     /// missing or an empty folder. A folder's contents go directly into `dest`;
-    /// a file is written as `dest/<name>`.
+    /// a file is written as `dest/<name>`. Nothing is overwritten: see
+    /// [`Stats::not_exported`].
     pub fn export(&self, path: &str, dest: &Path) -> Result<Stats> {
         if exists(dest)? && (!dest.is_dir() || !is_empty_dir(dest)?) {
             return Err(Error::AlreadyExists(dest.display().to_string()));
@@ -500,17 +505,19 @@ impl Vault {
         let mut stats = Stats::default();
         fs::create_dir_all(dest)?;
         match components.split_last() {
-            None => self.export_dir(&self.root_dir(), dest, &mut stats)?,
+            None => self.export_dir(&self.root_dir(), "", dest, &mut stats)?,
             Some((name, parents)) => {
-                names::validate_export_name(name)?;
                 let parent = self.resolve_dir(parents, path)?;
                 let node = self.node(&parent, name)?;
                 match node.kind()? {
                     None => return Err(Error::NotFound(path.into())),
                     Some(EntryKind::Dir) => {
-                        self.export_dir(&self.open_dir(&parent, &node)?, dest, &mut stats)?
+                        let dir = self.open_dir(&parent, &node)?;
+                        let shown = format!("/{}", components.join("/"));
+                        self.export_dir(&dir, &shown, dest, &mut stats)?
                     }
                     Some(EntryKind::File) => {
+                        names::validate_export_name(name)?;
                         self.export_file(&node, &dest.join(name), &mut stats)?
                     }
                 }
@@ -945,19 +952,30 @@ impl Vault {
         Ok(())
     }
 
-    fn export_dir(&self, dir: &DirRef, dest: &Path, stats: &mut Stats) -> Result<()> {
+    /// `path` is where `dir` is in the vault.
+    fn export_dir(&self, dir: &DirRef, path: &str, dest: &Path, stats: &mut Stats) -> Result<()> {
         for (entry, node) in self.read_dir(dir)? {
-            names::validate_export_name(&entry.name)?;
+            let path = format!("{path}/{}", entry.name);
+            let mut leave_out = |what: &str| {
+                stats.not_exported.push(care::Problem {
+                    path: path.clone(),
+                    what: what.into(),
+                })
+            };
+            if names::validate_export_name(&entry.name).is_err() {
+                leave_out("Windows does not allow this name; rename it in the vault");
+                continue;
+            }
             let target = dest.join(&entry.name);
-            // Two names may differ only by letter case.
             if exists(&target)? {
-                return Err(Error::AlreadyExists(target.display().to_string()));
+                leave_out("another item has the same name but for upper and lower case; rename one of them in the vault");
+                continue;
             }
             match entry.kind {
                 EntryKind::Dir => {
                     fs::create_dir(&target)?;
                     stats.dirs += 1;
-                    self.export_dir(&self.open_dir(dir, &node)?, &target, stats)?;
+                    self.export_dir(&self.open_dir(dir, &node)?, &path, &target, stats)?;
                 }
                 EntryKind::File => self.export_file(&node, &target, stats)?,
             }

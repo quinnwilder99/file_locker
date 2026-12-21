@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "flk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "flk-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "flk-mount",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "flk-mount"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "log",
  "tempfile",
@@ -5282,7 +5282,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "aes-siv",

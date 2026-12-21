@@ -19,7 +19,7 @@ use crate::config::{SlotKind, VaultConfig, BACKUP_FILE, CONFIG_FILE};
 use crate::fs_util::{
     exists, is_empty_dir, read_small, refuse_links, write_atomic, write_atomic_with, MAX_PART_LEN,
 };
-use crate::names::{ENTRY_SUFFIX, SHORTENED_SUFFIX};
+use crate::names::{self, ENTRY_SUFFIX, SHORTENED_SUFFIX};
 use crate::{content, Error, Result};
 
 /// Marks a folder as a backup made by [`Vault::back_up`]. Without it a folder
@@ -95,6 +95,8 @@ pub(super) struct Survey {
     pub(super) folders: u64,
     pub(super) bytes: u64,
     pub(super) problems: Vec<Problem>,
+    /// Paths of entries that the drive does not show.
+    hidden: Vec<String>,
 }
 
 pub(super) struct Found {
@@ -108,8 +110,14 @@ impl Vault {
     /// two is damaged.
     pub fn check_contents(&self, on_progress: OnProgress) -> Result<CheckReport> {
         let repaired = self.repair_config()?;
-        let mut report = self.examine(self.survey()?, on_progress, &mut |_| Ok(()))?;
+        let mut survey = self.survey()?;
+        let hidden = std::mem::take(&mut survey.hidden);
+        let mut report = self.examine(survey, on_progress, &mut |_| Ok(()))?;
         report.repaired = repaired;
+        report.problems.extend(hidden.into_iter().map(|path| Problem {
+            path,
+            what: "Windows does not allow this name, so it is not shown on the drive. File Locker does not make such names: did this vault come from someone else? Rename it with `flk mv`".into(),
+        }));
         report.problems.extend(self.config_problem());
         if let Some(unfinished) = self.unfinished_replacement() {
             let what = match unfinished {
@@ -137,7 +145,12 @@ impl Vault {
     pub fn back_up(&self, dest: &Path, on_progress: OnProgress) -> Result<BackupReport> {
         self.prepare_backup(dest)?;
         write_info(dest, last_completed(dest))?;
-        let config = VaultConfig::load(&self.root)?;
+        let config = if self.keys_in_doubt() {
+            // What opened the vault is good, at least.
+            self.config.clone()
+        } else {
+            VaultConfig::load(&self.root)?
+        };
         let history = RekeyInfo::read(&self.root);
         // If the vault's keys were replaced since, the backup keeps opening
         // with the old ones until every file is there under the new ones.
@@ -442,6 +455,9 @@ impl Vault {
                 }
             };
             let path = format!("{path}/{}", entry.name);
+            if names::validate_new_name(&entry.name).is_err() {
+                survey.hidden.push(path.clone());
+            }
             if node.long_name.is_some() {
                 survey.parts.push(node.path.join(LONG_NAME_FILE));
             }
@@ -499,6 +515,12 @@ impl Vault {
                 ),
             });
         }
+    }
+
+    /// Whether the two copies of `vault.json` differ, so that the password or
+    /// the recovery key may work with only one of them, or no more at all.
+    pub fn keys_in_doubt(&self) -> bool {
+        self.config_problem().is_some()
     }
 
     /// Both copies of `vault.json` can be read, but they differ. Which of the

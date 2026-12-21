@@ -362,7 +362,8 @@ every step; and does the same for backups. A real power cut or full disk has not
 Installer (Inno Setup, `scripts\build-installer.ps1`): per-machine install, bundles the official
 WinFsp 2.1 MSI (SHA-256 checked at build time) and runs it only if WinFsp is missing, registers
 `.flkvault` and the "Move into vault…" verb for files and folders, optional start at sign-in,
-closes File Locker before upgrading or uninstalling, and leaves vaults and WinFsp in place on
+asks the user to exit File Locker before upgrading or uninstalling (Setup sees its mutex; exiting
+warns about open files and unsaved recovery keys), and leaves vaults and WinFsp in place on
 uninstall.
 
 An instance started with `FILE_LOCKER_DATA_DIR` has its own mutex and window class, so the GUI
@@ -386,14 +387,21 @@ anything but real contents, and must touch nothing outside the vault. Beyond aut
 - **Folder loops** are refused (see Vault layout).
 - **Names.** Names that Windows allows in no path (`C:x`, `a:b`, `a?`) cannot be created, are not
   shown on the drive, and cannot be exported; `dest\C:x` would mean a file on drive C. Device names
-  and names ending in a dot or space cannot be exported either. Exporting never overwrites.
+  and names ending in a dot or space cannot be exported either. An export leaves such items out, and
+  those whose name differs from another's only by letter case, says which, and exports the rest;
+  it never overwrites. *Check* lists names that the drive does not show.
 - **Sizes.** `vault.json`, `dir.id` and `name.flk` are read only up to a small limit, and a file
   cannot be made longer than 2^60 bytes, so that sizes never overflow.
 - **Password settings.** Whoever can write to `vault.json` can weaken the Argon2id settings. The
   password then stops working, which may lead the user to reset it with the recovery key. The
   settings are therefore not trusted after a recovery key: a new password gets at least the defaults.
-- **Damaged key slot.** One bad byte can disable the recovery key without anyone noticing. *Check*
-  compares `vault.json` with its spare copy, and while they differ a backup keeps its own.
+- **Damaged key slot.** One bad byte can disable the recovery key without anyone noticing. The
+  spare copy of `vault.json` is therefore tried when the first does not open (except while keys are
+  being replaced, when it may hold the old ones). While the two differ, unlocking warns, *Check*
+  reports it, and a backup keeps its own copy. Replacing the keys puts it right.
+- **Impossible settings.** A `vault.json` with key-derivation settings out of range, or without
+  exactly one entry per key, counts as damaged, so the spare is used. Memory times passes is limited
+  to 16 GiB, twice the most that File Locker chooses, so that unlocking cannot take minutes.
 
 `vault/hostile_tests.rs` tries each of these, and then random damage: bit flips, cuts, insertions,
 mixed-up blocks, lost, doubled and moved files and folders, swapped folder IDs, and nonsense in the

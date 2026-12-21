@@ -13,7 +13,10 @@ $msiUrl = "https://github.com/winfsp/winfsp/releases/download/v2.1/$msiName"
 # SHA-256 of the official release, as published in the winget manifest.
 $msiHash = "073A70E00F77423E34BED98B86E600DEF93393BA5822204FAC57A29324DB9F7A"
 
-Write-Host "Building release binaries..."
+if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "([\d.]+)"') { throw "no version in Cargo.toml" }
+$version = $Matches[1]
+
+Write-Host "Building release binaries of version $version..."
 cargo build --release -p flk-app -p flk
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
@@ -38,6 +41,8 @@ $iscc = @(
 if (-not $iscc) { throw "Inno Setup 6 not found (winget install JRSoftware.InnoSetup)" }
 
 Write-Host "Building the installer..."
-& $iscc /Qp "installer\FileLocker.iss"
+& $iscc /Qp "/DAppVersion=$version" "installer\FileLocker.iss"
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
-Get-ChildItem dist\*.exe | Select-Object Name, @{n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }
+$setup = Get-Item "dist\FileLocker-Setup-$version.exe"
+$setup | Select-Object Name, @{n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }
+"SHA-256: $((Get-FileHash $setup -Algorithm SHA256).Hash)"

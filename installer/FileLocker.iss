@@ -2,7 +2,9 @@
 ; which compiles the release binaries and fetches the WinFsp installer first.
 
 #define AppName "File Locker"
-#define AppVersion "0.1.0"
+#ifndef AppVersion
+  #error Build with scripts\build-installer.ps1, which passes the version
+#endif
 #define AppExe "FileLocker.exe"
 #define WinFspMsi "winfsp-2.1.25156.msi"
 
@@ -25,15 +27,24 @@ OutputBaseFilename=FileLocker-Setup-{#AppVersion}
 SetupIconFile=..\crates\flk-app\assets\app.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
+VersionInfoVersion={#AppVersion}
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
+; File Locker holds this mutex while it runs. Setup and Uninstall ask the user
+; to exit it, which warns about open files and unsaved recovery keys; closing it
+; from outside would not.
+AppMutex=Local\FileLocker.Instance
 CloseApplications=yes
 RestartApplications=no
 ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+SetupAppRunningError=File Locker is running.%n%nRight-click its icon near the clock (it may be behind the ^ arrow), choose Exit, then click OK to continue. This locks your vaults.
+UninstallAppRunningError=File Locker is running.%n%nRight-click its icon near the clock (it may be behind the ^ arrow), choose Exit, then click OK to continue. This locks your vaults.
 
 [Tasks]
 Name: "startup"; Description: "Start File Locker when I sign in to Windows"; GroupDescription: "Options:"
@@ -68,10 +79,6 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\{#WinFspMsi}"" /qn /norestart"; StatusMsg: "Installing WinFsp (lets vaults open as drives)…"; Flags: waituntilterminated; Check: not WinFspInstalled
 Filename: "{app}\{#AppExe}"; Description: "Open File Locker"; Flags: nowait postinstall skipifsilent runasoriginaluser
-
-[UninstallRun]
-; Lock every vault before removing the app.
-Filename: "{sys}\taskkill.exe"; Parameters: "/im {#AppExe}"; Flags: runhidden; RunOnceId: "CloseFileLocker"
 
 [UninstallDelete]
 Type: files; Name: "{app}\*.log"

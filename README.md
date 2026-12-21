@@ -7,12 +7,15 @@ editions, which do not have BitLocker.
 
 ## Install
 
-Run `FileLocker-Setup-0.1.0.exe` and approve the administrator prompt. Setup:
+Run `FileLocker-Setup-0.2.0.exe` and approve the administrator prompt. Setup:
 
 - installs File Locker and adds it to the Start menu;
 - installs [WinFsp](https://winfsp.dev) if it is missing (it lets vaults appear as drives);
 - adds "Unlock vault" for vault files and "Move into vault…" to Explorer's right-click menu;
 - optionally starts File Locker when you sign in (you can change this later in Settings).
+
+To update, run the new setup file. If File Locker is running, right-click its tray icon and choose
+*Exit* first. Your vaults, settings and passwords stay as they are.
 
 File Locker then lives in the notification area (the tray, next to the clock). The icon is
 blue while every vault is locked and green while any vault is unlocked.
