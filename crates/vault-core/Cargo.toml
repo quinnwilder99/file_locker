@@ -25,5 +25,6 @@ zeroize = "1"
 tempfile = "3"
 
 [target."cfg(windows)".dependencies]
-# VirtualLock keeps key pages out of the pagefile.
-windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
+# VirtualLock keeps key pages out of the pagefile; Storage tells the free space;
+# Threading has the named objects that tell which vaults are open.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }

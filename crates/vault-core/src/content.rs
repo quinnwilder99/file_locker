@@ -11,15 +11,18 @@
 //! The final chunk is always shorter than a full chunk (possibly empty), and the
 //! AAD marks it as last, so truncation, reordering and appending are detected.
 
+use std::cmp::Ordering;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use zeroize::Zeroizing;
 
+use crate::disk::Disk;
 use crate::fs_util::temp_path_beside;
+use crate::journal::{self, Journal};
 use crate::secret::SecretBytes;
 
 use crate::{random_fill, Error, Result};
@@ -27,11 +30,14 @@ use crate::{random_fill, Error, Result};
 pub(crate) const CHUNK_LEN: usize = 64 * 1024;
 const MAGIC: &[u8; 4] = b"FLKF";
 const VERSION: u8 = 1;
-const NONCE_LEN: usize = 12;
+pub(crate) const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const FILE_KEY_LEN: usize = 32;
+/// More than any disk holds, and small enough that sizes never overflow.
+const MAX_LEN: u64 = 1 << 60;
+const TOO_LONG: Error = Error::NotAllowed("make a file longer than the largest possible size");
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 1 + NONCE_LEN + FILE_KEY_LEN + TAG_LEN;
-const CHUNK_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
+pub(crate) const CHUNK_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
 pub(crate) const SEALED_CHUNK_LEN: usize = CHUNK_LEN + CHUNK_OVERHEAD;
 
 /// Plaintext size of an encrypted file of `sealed_len` bytes, or `None` if no
@@ -49,35 +55,85 @@ pub(crate) fn encrypt(
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<u64> {
-    let (header, header_nonce, file_key) = new_header(content_key)?;
-    output.write_all(&header)?;
-
-    let chunk_cipher = cipher(&file_key);
+    let mut sealer = Sealer::new(content_key, &mut output)?;
     let mut buf = Zeroizing::new(vec![0u8; CHUNK_LEN]);
     let mut total = 0u64;
-    for index in 0u64.. {
+    loop {
         let len = read_full(&mut input, &mut buf)?;
-        let last = len < CHUNK_LEN;
-        let mut nonce = [0u8; NONCE_LEN];
-        random_fill(&mut nonce)?;
-        let sealed = chunk_cipher
-            .encrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: &buf[..len],
-                    aad: &chunk_aad(&header_nonce, index, last),
-                },
-            )
-            .expect("AES-GCM encryption of a 64 KiB chunk cannot fail");
-        output.write_all(&nonce)?;
-        output.write_all(&sealed)?;
+        sealer.write_all(&buf[..len])?;
         total += len as u64;
-        if last {
+        if len < CHUNK_LEN {
             break;
         }
     }
-    output.flush()?;
+    sealer.finish()?;
     Ok(total)
+}
+
+/// Encrypts what is written to it into a new file with its own key. The file
+/// is complete only after [`finish`](Self::finish).
+pub(crate) struct Sealer<W: Write> {
+    output: W,
+    cipher: Aes256Gcm,
+    header_nonce: [u8; NONCE_LEN],
+    index: u64,
+    /// The chunk being filled; never left full.
+    chunk: Zeroizing<Vec<u8>>,
+}
+
+impl<W: Write> Sealer<W> {
+    pub(crate) fn new(content_key: &[u8; 32], mut output: W) -> Result<Self> {
+        let (header, header_nonce, file_key) = new_header(content_key)?;
+        output.write_all(&header)?;
+        Ok(Self {
+            output,
+            cipher: cipher(&file_key),
+            header_nonce,
+            index: 0,
+            chunk: Zeroizing::new(Vec::with_capacity(CHUNK_LEN)),
+        })
+    }
+
+    pub(crate) fn finish(mut self) -> Result<()> {
+        self.seal(true)?;
+        Ok(self.output.flush()?)
+    }
+
+    fn seal(&mut self, last: bool) -> io::Result<()> {
+        let mut nonce = [0u8; NONCE_LEN];
+        random_fill(&mut nonce).map_err(io::Error::other)?;
+        let sealed = self
+            .cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &self.chunk,
+                    aad: &chunk_aad(&self.header_nonce, self.index, last),
+                },
+            )
+            .expect("AES-GCM encryption of a 64 KiB chunk cannot fail");
+        self.output.write_all(&nonce)?;
+        self.output.write_all(&sealed)?;
+        self.index += 1;
+        self.chunk.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for Sealer<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min(CHUNK_LEN - self.chunk.len());
+        self.chunk.extend_from_slice(&buf[..n]);
+        if self.chunk.len() == CHUNK_LEN {
+            self.seal(false)?;
+        }
+        Ok(n)
+    }
+
+    /// Passes on whole chunks only; the rest waits for more data.
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
 }
 
 /// Decrypts `input` to `output`. Returns the number of plaintext bytes.
@@ -185,7 +241,7 @@ fn open_header(
 }
 
 /// Size on disk of an encrypted file holding `len` plaintext bytes.
-fn sealed_len(len: u64) -> u64 {
+pub(crate) fn sealed_len(len: u64) -> u64 {
     let chunk = CHUNK_LEN as u64;
     HEADER_LEN as u64
         + (len / chunk) * SEALED_CHUNK_LEN as u64
@@ -193,7 +249,7 @@ fn sealed_len(len: u64) -> u64 {
         + len % chunk
 }
 
-fn chunk_offset(index: u64) -> u64 {
+pub(crate) fn chunk_offset(index: u64) -> u64 {
     HEADER_LEN as u64 + index * SEALED_CHUNK_LEN as u64
 }
 
@@ -202,44 +258,67 @@ fn chunk_offset(index: u64) -> u64 {
 /// fresh nonce, and keeps the final-chunk rule, so the file is always valid
 /// for whole-file decryption too.
 ///
-/// Not crash-atomic: if a chunk rewrite is interrupted, that chunk fails
-/// authentication afterwards while the rest of the file stays readable.
+/// Changing a file never puts at risk what was in it when it was last
+/// flushed ([`sync`](Self::sync), which closing the file does too): after a
+/// crash or power cut, each chunk is either as it was then or as written since
+/// (see the `journal` module). As on any drive, this does not hold for the old
+/// contents of a file that was first cut to nothing. A write that fails, such
+/// as on a full disk, leaves the chunk it failed on as it was.
 pub struct VaultFile {
-    file: File,
+    disk: Disk,
     header_nonce: [u8; NONCE_LEN],
     cipher: Aes256Gcm,
     len: u64,
+    /// The length at the last flush, while there is anything worth protecting:
+    /// not for a new or emptied file.
+    base: Option<u64>,
+    /// The base is known to be on disk (false for a file just opened: it may
+    /// have been written moments ago).
+    base_flushed: bool,
+    /// Changed since the last flush.
+    dirty: bool,
+    /// A failed write could not be undone. Only the journal, which stays for
+    /// the next time the file is opened, can put things right.
+    broken: bool,
+    journal_dir: PathBuf,
+    journal: Option<Journal>,
 }
 
 impl VaultFile {
     /// Creates an empty encrypted file at `path` and keeps it open.
     ///
     /// Written under a temporary name and renamed into place, so `path` never
-    /// holds a partial header. Not synced to disk: an empty new file is not
-    /// worth a flush, and callers that need durability call [`sync`](Self::sync).
-    /// Keeping the handle also avoids a reopen, which antivirus scanners make
-    /// slow for new, random-looking files.
-    pub(crate) fn create(content_key: &[u8; 32], path: &Path) -> Result<Self> {
+    /// holds a partial header. Keeping the handle avoids a reopen, which
+    /// antivirus scanners make slow for new, random-looking files.
+    pub(crate) fn create(content_key: &[u8; 32], path: &Path, journal_dir: &Path) -> Result<Self> {
         let tmp = temp_path_beside(path)?;
         let result = (|| {
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&tmp)?;
             let (header, header_nonce, file_key) = new_header(content_key)?;
-            file.write_all(&header)?;
-            let mut created = Self {
-                file,
-                header_nonce,
-                cipher: cipher(&file_key),
-                len: 0,
-            };
-            created.write_chunk(0, &[], true)?;
+            let cipher = cipher(&file_key);
+            let mut start = header.to_vec();
+            start.extend(seal_chunk(&cipher, &header_nonce, 0, true, &[])?);
+            let disk = Disk::new(file, path);
+            disk.write_at(0, &start)?;
             // The handle stays valid across the rename (std opens files with
             // delete sharing).
             std::fs::rename(&tmp, path)?;
-            Ok(created)
+            Ok(Self {
+                disk,
+                header_nonce,
+                cipher,
+                len: 0,
+                base: None,
+                base_flushed: false,
+                dirty: true,
+                broken: false,
+                journal_dir: journal_dir.into(),
+                journal: None,
+            })
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -247,24 +326,46 @@ impl VaultFile {
         result
     }
 
-    pub(crate) fn open(content_key: &[u8; 32], path: &Path) -> Result<Self> {
-        let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+    /// Opens a file, first repairing it if a crash interrupted a change to it.
+    pub(crate) fn open(content_key: &[u8; 32], path: &Path, journal_dir: &Path) -> Result<Self> {
+        let file = match OpenOptions::new().read(true).write(true).open(path) {
             Ok(file) => file,
             // A read-only vault (e.g. on write-protected media) still opens for reading.
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => File::open(path)?,
             Err(e) => return Err(e.into()),
         };
-        let len = plaintext_len(file.metadata()?.len())
-            .ok_or_else(|| Error::Corrupt("file has an impossible size".into()))?;
+        let disk = Disk::new(file, path);
+        let impossible = || Error::Corrupt("file has an impossible size".into());
+        if disk.len()? < HEADER_LEN as u64 {
+            return Err(impossible());
+        }
         let mut header = [0u8; HEADER_LEN];
-        file.read_exact(&mut header)?;
+        disk.read_at(0, &mut header)?;
         let (header_nonce, file_key) = open_header(content_key, &header)?;
+        let cipher = cipher(&file_key);
+        if journal::path_for(journal_dir, &header_nonce).exists() {
+            journal::recover(journal_dir, &disk, &cipher, &header_nonce)?;
+        }
+        let len = plaintext_len(disk.len()?).ok_or_else(impossible)?;
         Ok(Self {
-            file,
+            disk,
             header_nonce,
-            cipher: cipher(&file_key),
+            cipher,
             len,
+            base: (len > 0).then_some(len),
+            base_flushed: false,
+            dirty: false,
+            broken: false,
+            journal_dir: journal_dir.into(),
+            journal: None,
         })
+    }
+
+    /// The random ID in a file's header, which names its journal.
+    pub(crate) fn header_nonce(path: &Path) -> Result<[u8; NONCE_LEN]> {
+        let mut start = [0u8; 5 + NONCE_LEN];
+        File::open(path)?.read_exact(&mut start)?;
+        Ok(start[5..].try_into().expect("fixed slice"))
     }
 
     /// Plaintext length.
@@ -287,7 +388,7 @@ impl VaultFile {
         while pos < end {
             let index = pos / chunk;
             let chunk_start = index * chunk;
-            let plain = self.read_chunk(index, self.len)?;
+            let plain = self.decrypt_chunk(index, &self.read_sealed(index)?)?;
             let from = (pos - chunk_start) as usize;
             let to = ((end - chunk_start) as usize).min(plain.len());
             let at = (pos - offset) as usize;
@@ -304,93 +405,232 @@ impl VaultFile {
         }
         let end = offset
             .checked_add(data.len() as u64)
-            .ok_or(Error::NotAllowed(
-                "write past the largest possible file size",
-            ))?;
-        self.update(offset, data, self.len.max(end))
+            .filter(|&end| end <= MAX_LEN)
+            .ok_or(TOO_LONG)?;
+        self.change(|file| file.update(offset, data, file.len.max(end)))
     }
 
     /// Truncates or zero-extends the file to `new_len` bytes.
     pub fn set_len(&mut self, new_len: u64) -> Result<()> {
-        if new_len == self.len {
+        if new_len > MAX_LEN {
+            return Err(TOO_LONG);
+        }
+        match new_len.cmp(&self.len) {
+            Ordering::Equal => Ok(()),
+            Ordering::Greater => self.change(|file| file.update(file.len, &[], new_len)),
+            Ordering::Less => self.change(|file| file.shrink(new_len)),
+        }
+    }
+
+    /// Returns once all changes are safely on disk. Cheap if there are none.
+    pub fn sync(&mut self) -> Result<()> {
+        self.check_usable()?;
+        if !self.dirty {
             return Ok(());
         }
-        self.update(new_len.min(self.len), &[], new_len)
+        self.disk.sync()?;
+        self.dirty = false;
+        self.base = (self.len > 0).then_some(self.len);
+        self.base_flushed = true;
+        match &mut self.journal {
+            Some(journal) if journal.active() => journal.reset(),
+            _ => Ok(()),
+        }
     }
 
-    pub fn sync(&mut self) -> Result<()> {
-        Ok(self.file.sync_data()?)
+    /// Closes a file that is about to be deleted, without flushing it.
+    pub fn discard(mut self) {
+        self.dirty = false;
     }
 
-    /// Writes `data` at `offset` and makes the file `new_len` bytes long
-    /// (`new_len >= offset + data.len()`), re-encrypting only affected chunks.
+    fn check_usable(&self) -> Result<()> {
+        if self.broken {
+            return Err(Error::Io(io::Error::other(
+                "an earlier write failed; close the file and open it again",
+            )));
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, change: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.check_usable()?;
+        change(self)?;
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|j| j.active() && j.is_due())
+        {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Makes sure the chunks `first..=last` can be brought back after a crash,
+    /// as they were at the last flush. Call before changing them.
+    fn protect(&mut self, first: u64, last: u64, new_len: u64) -> Result<()> {
+        let Some(base) = self.base else {
+            return Ok(());
+        };
+        if !self.base_flushed {
+            self.disk.sync()?;
+            self.base_flushed = true;
+        }
+        let journal = match &mut self.journal {
+            Some(journal) => journal,
+            none => none.insert(Journal::create(&self.journal_dir, self.header_nonce)?),
+        };
+        if !journal.active() {
+            journal.begin(&self.cipher, base)?;
+        }
+        if new_len != self.len {
+            journal.note_lengths(&self.cipher, self.len, new_len)?;
+        }
+        journal.save(&self.cipher, &self.disk, first, last)
+    }
+
+    /// Writes `data` at `offset` and makes the file `new_len` bytes long (at
+    /// least `offset + data.len()` and the current length), re-encrypting only
+    /// affected chunks.
     fn update(&mut self, offset: u64, data: &[u8], new_len: u64) -> Result<()> {
         let old_len = self.len;
         let chunk = CHUNK_LEN as u64;
-        let data_end = offset + data.len() as u64;
+        let grows = new_len > old_len;
         // From the first chunk that changes, through the new final chunk if
-        // the length changes (the old final chunk stops being final, or a
-        // truncated chunk becomes final), else through the last chunk written.
-        let first = offset.min(old_len).min(new_len) / chunk;
-        let last = if new_len != old_len {
+        // the file grows, else through the last chunk written.
+        let first = offset.min(old_len) / chunk;
+        let last = if grows {
             new_len / chunk
-        } else if data.is_empty() {
-            return Ok(());
         } else {
-            (data_end - 1) / chunk
+            (offset + data.len() as u64 - 1) / chunk
         };
-        for index in first..=last {
-            let chunk_start = index * chunk;
-            let chunk_len = (new_len - chunk_start).min(chunk) as usize;
-            let mut plain = if index <= old_len / chunk {
-                self.read_chunk(index, old_len)?
-            } else {
-                Zeroizing::new(Vec::with_capacity(CHUNK_LEN))
-            };
-            plain.resize(chunk_len, 0);
-            let lo = offset.max(chunk_start);
-            let hi = data_end.min(chunk_start + chunk_len as u64);
-            if lo < hi {
-                plain[(lo - chunk_start) as usize..(hi - chunk_start) as usize]
-                    .copy_from_slice(&data[(lo - offset) as usize..(hi - offset) as usize]);
+        let old_last = old_len / chunk;
+
+        self.protect(first, last.min(old_last), new_len)?;
+        self.dirty = true;
+        if grows {
+            // Claims the disk space up front: if there is not enough, nothing
+            // has changed yet.
+            if let Err(e) = self.disk.set_len(sealed_len(new_len)) {
+                self.undo(|file| file.disk.set_len(sealed_len(old_len)));
+                return Err(e.into());
             }
-            self.write_chunk(index, &plain, index == new_len / chunk)?;
         }
-        self.file.set_len(sealed_len(new_len))?;
+        // New chunks first, then the old final one: that single write turns
+        // the longer file into the valid one.
+        for index in (old_last + 1..=last).chain((first..=last.min(old_last)).rev()) {
+            if let Err(e) = self.update_chunk(index, offset, data, new_len) {
+                if grows && index >= old_last {
+                    self.undo(|file| file.disk.set_len(sealed_len(old_len)));
+                } else {
+                    self.len = new_len;
+                }
+                return Err(e);
+            }
+        }
         self.len = new_len;
         Ok(())
     }
 
-    /// Decrypts chunk `index` of a file that is `len` plaintext bytes long.
-    fn read_chunk(&mut self, index: u64, len: u64) -> Result<Zeroizing<Vec<u8>>> {
+    /// Re-encrypts chunk `index` of the updated file, or leaves it as it was.
+    fn update_chunk(&mut self, index: u64, offset: u64, data: &[u8], new_len: u64) -> Result<()> {
         let chunk = CHUNK_LEN as u64;
-        let last = index == len / chunk;
-        let plain_len = if last {
-            (len % chunk) as usize
+        let chunk_start = index * chunk;
+        let chunk_len = (new_len - chunk_start).min(chunk) as usize;
+        let old = if index <= self.len / chunk {
+            Some(self.read_sealed(index)?)
         } else {
-            CHUNK_LEN
+            None
         };
-        let mut sealed = vec![0u8; plain_len + CHUNK_OVERHEAD];
-        self.file.seek(SeekFrom::Start(chunk_offset(index)))?;
-        self.file
-            .read_exact(&mut sealed)
+        let mut plain = match &old {
+            Some(old) => self.decrypt_chunk(index, old)?,
+            None => Zeroizing::new(Vec::with_capacity(CHUNK_LEN)),
+        };
+        plain.resize(chunk_len, 0);
+        let lo = offset.max(chunk_start);
+        let hi = (offset + data.len() as u64).min(chunk_start + chunk_len as u64);
+        if lo < hi {
+            plain[(lo - chunk_start) as usize..(hi - chunk_start) as usize]
+                .copy_from_slice(&data[(lo - offset) as usize..(hi - offset) as usize]);
+        }
+        let result = self.write_chunk(index, &plain, index == new_len / chunk);
+        if let (Err(_), Some(old)) = (&result, &old) {
+            self.undo(|file| file.disk.write_at(chunk_offset(index), old));
+        }
+        result
+    }
+
+    fn shrink(&mut self, new_len: u64) -> Result<()> {
+        let old_len = self.len;
+        let chunk = CHUNK_LEN as u64;
+        let index = new_len / chunk;
+        if new_len > 0 {
+            self.protect(index, index, new_len)?;
+        } else if let Some(journal) = self.journal.as_mut().filter(|j| j.active()) {
+            journal.note_lengths(&self.cipher, old_len, 0)?;
+        }
+        let old = self.read_sealed(index)?;
+        // Emptying a file does not need its old contents, so it works even if
+        // they are damaged.
+        let mut plain = if new_len == 0 {
+            Zeroizing::new(Vec::new())
+        } else {
+            self.decrypt_chunk(index, &old)?
+        };
+        plain.truncate((new_len % chunk) as usize);
+        self.dirty = true;
+        let result = (|| {
+            self.write_chunk(index, &plain, true)?;
+            if self.base.is_some() && new_len > 0 {
+                // The new final chunk must be on disk before the rest is cut
+                // off, and the cut before the journal is emptied (below).
+                self.disk.sync()?;
+            }
+            Ok(self.disk.set_len(sealed_len(new_len))?)
+        })();
+        if result.is_err() {
+            self.undo(|file| {
+                file.disk.write_at(chunk_offset(index), &old)?;
+                file.disk.set_len(sealed_len(old_len))
+            });
+            return result;
+        }
+        self.len = new_len;
+        if new_len > 0 {
+            return match self.base {
+                Some(_) => self.sync(),
+                None => Ok(()),
+            };
+        }
+        // Nothing left to protect until the next flush.
+        self.base = None;
+        match &mut self.journal {
+            Some(journal) if journal.active() => journal.reset(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Puts back what a failed write may have changed.
+    fn undo(&mut self, undo: impl FnOnce(&Self) -> io::Result<()>) {
+        if undo(self).is_err() {
+            self.broken = true;
+        }
+    }
+
+    /// The encrypted bytes of chunk `index`.
+    fn read_sealed(&self, index: u64) -> Result<Vec<u8>> {
+        let mut sealed = vec![0u8; sealed_chunk_len(self.len, index)];
+        self.disk
+            .read_at(chunk_offset(index), &mut sealed)
             .map_err(|e| match e.kind() {
                 io::ErrorKind::UnexpectedEof => Error::Integrity("file is truncated".into()),
                 _ => e.into(),
             })?;
-        let (nonce, body) = sealed.split_at(NONCE_LEN);
-        let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split at NONCE_LEN");
-        let decrypted = Zeroizing::new(
-            self.cipher
-                .decrypt(
-                    &Nonce::from(nonce),
-                    Payload {
-                        msg: body,
-                        aad: &chunk_aad(&self.header_nonce, index, last),
-                    },
-                )
-                .map_err(|_| Error::Integrity(format!("chunk {index}")))?,
-        );
+        Ok(sealed)
+    }
+
+    fn decrypt_chunk(&self, index: u64, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let last = index == self.len / CHUNK_LEN as u64;
+        let decrypted = open_chunk(&self.cipher, &self.header_nonce, index, last, sealed)?;
         // Full capacity up front, so resizing later never reallocates and
         // leaves an unwiped copy behind.
         let mut plain = Zeroizing::new(Vec::with_capacity(CHUNK_LEN));
@@ -398,26 +638,79 @@ impl VaultFile {
         Ok(plain)
     }
 
-    fn write_chunk(&mut self, index: u64, plain: &[u8], last: bool) -> Result<()> {
-        let mut nonce = [0u8; NONCE_LEN];
-        random_fill(&mut nonce)?;
-        let sealed = self
-            .cipher
-            .encrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: plain,
-                    aad: &chunk_aad(&self.header_nonce, index, last),
-                },
-            )
-            .expect("AES-GCM encryption of a 64 KiB chunk cannot fail");
-        let mut out = Vec::with_capacity(NONCE_LEN + sealed.len());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&sealed);
-        self.file.seek(SeekFrom::Start(chunk_offset(index)))?;
-        self.file.write_all(&out)?;
-        Ok(())
+    fn write_chunk(&self, index: u64, plain: &[u8], last: bool) -> Result<()> {
+        let sealed = seal_chunk(&self.cipher, &self.header_nonce, index, last, plain)?;
+        Ok(self.disk.write_at(chunk_offset(index), &sealed)?)
     }
+}
+
+impl Drop for VaultFile {
+    /// Flushes, so that a closed file is a safe one. Callers that want to know
+    /// about a failure call [`sync`](Self::sync) first.
+    fn drop(&mut self) {
+        let clean = self.sync().is_ok();
+        if let Some(journal) = self.journal.take() {
+            if clean {
+                journal.delete();
+            }
+        }
+    }
+}
+
+/// Size on disk of chunk `index` in a file holding `len` plaintext bytes.
+pub(crate) fn sealed_chunk_len(len: u64, index: u64) -> usize {
+    if index == len / CHUNK_LEN as u64 {
+        (len % CHUNK_LEN as u64) as usize + CHUNK_OVERHEAD
+    } else {
+        SEALED_CHUNK_LEN
+    }
+}
+
+/// Encrypts one chunk under a fresh random nonce.
+pub(crate) fn seal_chunk(
+    cipher: &Aes256Gcm,
+    header_nonce: &[u8; NONCE_LEN],
+    index: u64,
+    last: bool,
+    plain: &[u8],
+) -> Result<Vec<u8>> {
+    let mut nonce = [0u8; NONCE_LEN];
+    random_fill(&mut nonce)?;
+    let sealed = cipher
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: plain,
+                aad: &chunk_aad(header_nonce, index, last),
+            },
+        )
+        .expect("AES-GCM encryption of a 64 KiB chunk cannot fail");
+    let mut out = Vec::with_capacity(NONCE_LEN + sealed.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// Authenticates and decrypts one chunk.
+pub(crate) fn open_chunk(
+    cipher: &Aes256Gcm,
+    header_nonce: &[u8; NONCE_LEN],
+    index: u64,
+    last: bool,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let (nonce, body) = sealed.split_at(NONCE_LEN);
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split at NONCE_LEN");
+    cipher
+        .decrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: body,
+                aad: &chunk_aad(header_nonce, index, last),
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| Error::Integrity(format!("chunk {index}")))
 }
 
 fn cipher(key: &[u8; 32]) -> Aes256Gcm {
@@ -437,7 +730,7 @@ fn chunk_aad(header_nonce: &[u8; NONCE_LEN], index: u64, last: bool) -> [u8; NON
 }
 
 /// Reads until `buf` is full or the input ends. Returns the bytes read.
-fn read_full(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_full(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match input.read(&mut buf[filled..]) {
@@ -572,7 +865,7 @@ mod tests {
         let mut sealed = Vec::new();
         encrypt(&KEY, initial, &mut sealed).unwrap();
         std::fs::write(&path, sealed).unwrap();
-        let file = VaultFile::open(&KEY, &path).unwrap();
+        let file = VaultFile::open(&KEY, &path, &path.with_file_name("journal")).unwrap();
         (path, file)
     }
 
@@ -635,7 +928,7 @@ mod tests {
         assert_matches_model(&path, &mut file, &model);
 
         // Reopening sees the same contents.
-        let mut reopened = VaultFile::open(&KEY, &path).unwrap();
+        let mut reopened = VaultFile::open(&KEY, &path, &path.with_file_name("journal")).unwrap();
         assert_matches_model(&path, &mut reopened, &model);
     }
 
@@ -670,7 +963,7 @@ mod tests {
         bytes[HEADER_LEN + SEALED_CHUNK_LEN + 40] ^= 1;
         std::fs::write(&path, bytes).unwrap();
 
-        let mut file = VaultFile::open(&KEY, &path).unwrap();
+        let mut file = VaultFile::open(&KEY, &path, &path.with_file_name("journal")).unwrap();
         let mut buf = [0u8; 16];
         assert_eq!(file.read_at(0, &mut buf).unwrap(), 16);
         assert!(matches!(

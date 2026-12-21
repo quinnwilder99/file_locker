@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use vault_core::{EntryKind, KdfParams, RecoveryKey, Stats, Vault};
+use vault_core::{CheckReport, EntryKind, KdfParams, Problem, Progress, RecoveryKey, Stats, Vault};
 use zeroize::Zeroizing;
 
 const MIN_PASSWORD_CHARS: usize = 8;
@@ -81,10 +81,25 @@ enum Command {
         from: String,
         to: String,
     },
+    /// Read everything in the vault and report any damage. Lock the vault first.
+    Check { vault: PathBuf },
+    /// Make or update an encrypted, verified backup in its own folder. Lock the vault first.
+    Backup {
+        vault: PathBuf,
+        /// A new or empty folder, or an earlier backup of this vault.
+        dest: PathBuf,
+    },
     /// Change the vault password.
     Passwd { vault: PathBuf },
     /// Open the vault with its recovery key and set a new password.
     Recover { vault: PathBuf },
+    /// Make a new recovery key; the old one stops working. If someone else may
+    /// know the old one, use replace-keys.
+    NewRecoveryKey { vault: PathBuf },
+    /// Encrypt everything anew, with a new password and recovery key, in case
+    /// someone knows the old ones. Needs free space for a second copy of the
+    /// vault while it runs. Lock the vault first.
+    ReplaceKeys { vault: PathBuf },
 }
 
 /// Prints warnings from the mount layer (damaged files, I/O errors) to stderr.
@@ -168,12 +183,75 @@ fn run(cli: Cli) -> Result<()> {
             path,
             recursive,
         } => print_tree(&unlock(&vault, &input)?, &path, recursive),
+        Command::Check { vault } => {
+            let check = unlock(&vault, &input)?.check_contents(&mut show_progress())?;
+            eprintln!();
+            for what in &check.repaired {
+                println!("Repaired: {what}.");
+            }
+            finish_check(&check)
+        }
+        Command::Backup { vault, dest } => {
+            let report = unlock(&vault, &input)?
+                .back_up(&dest, &mut show_progress())
+                .map_err(|e| match e {
+                    vault_core::Error::AlreadyExists(_) => {
+                        anyhow::anyhow!("it holds something else than a backup of this vault")
+                    }
+                    e => e.into(),
+                })
+                .with_context(|| format!("backing up to {}", dest.display()))?;
+            eprintln!();
+            println!(
+                "Backed up to {}: {} files copied, {} unchanged, {} removed.",
+                dest.display(),
+                report.copied,
+                report.unchanged,
+                report.removed
+            );
+            if report.kept_old_keys {
+                println!("The backup still has the vault's old keys and files, because the vault is damaged.");
+            }
+            if report.kept > 0 {
+                println!(
+                    "{} stored files that are no longer in the vault were kept in the backup, to be safe.",
+                    report.kept
+                );
+            }
+            finish_check(&report.check)
+        }
         Command::Passwd { vault } => {
             let mut vault = unlock(&vault, &input)?;
             let password = input.new_password()?;
             vault.change_password(password.as_bytes())?;
             println!("Password changed. Your recovery key is unchanged.");
             Ok(())
+        }
+        Command::NewRecoveryKey { vault } => {
+            let recovery = unlock(&vault, &input)?.replace_recovery_key()?;
+            println!("The old recovery key no longer opens this vault.\n");
+            show_recovery_key(&recovery, &input)
+        }
+        Command::ReplaceKeys { vault } => {
+            let mut vault = unlock(&vault, &input)?;
+            let password = input.new_password()?;
+            let report = vault
+                .replace_keys(password.as_bytes(), &mut show_progress())
+                .context("the vault still has its old keys")?;
+            eprintln!();
+            let Some(recovery) = report.recovery else {
+                print_problems(&report.problems);
+                bail!("the vault is damaged and still has its old keys. Restore or delete what is damaged, then try again");
+            };
+            println!("Encrypted {} files with new keys. The old password and recovery key no longer open this vault.", report.files);
+            println!("Copies made before, such as backups, still open with them: back up again, and delete copies you do not need.");
+            if report.leftovers {
+                println!(
+                    "Some of the old files could not be deleted yet; the next unlock tries again."
+                );
+            }
+            println!();
+            show_recovery_key(&recovery, &input)
         }
         Command::Recover { vault: path } => {
             let text = input.secret("Recovery key: ")?;
@@ -195,6 +273,11 @@ fn create(path: &Path, input: &SecretInput) -> Result<()> {
     let (_, recovery) = Vault::create(path, password.as_bytes(), kdf)
         .with_context(|| format!("creating {}", path.display()))?;
     println!("Vault created at {}\n", path.display());
+    show_recovery_key(&recovery, input)
+}
+
+/// Shows a new recovery key and makes sure that it was written down.
+fn show_recovery_key(recovery: &RecoveryKey, input: &SecretInput) -> Result<()> {
     println!("RECOVERY KEY: write it down and keep it somewhere safe, away from this computer.");
     println!(
         "It is the only way back in if you forget your password. It will not be shown again.\n"
@@ -205,7 +288,7 @@ fn create(path: &Path, input: &SecretInput) -> Result<()> {
         loop {
             let typed = input.secret("Type the recovery key to confirm you saved it: ")?;
             match RecoveryKey::parse(&typed) {
-                Ok(key) if key == recovery => break,
+                Ok(key) if key == *recovery => break,
                 Ok(_) => eprintln!("That is a valid key, but not this vault's. Try again."),
                 Err(e) => eprintln!("{e}. Try again."),
             }
@@ -260,6 +343,38 @@ fn print_tree(vault: &Vault, path: &str, recursive: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Prints a percentage to stderr whenever it changes.
+fn show_progress() -> impl FnMut(&Progress) -> bool {
+    let mut shown = None;
+    move |p| {
+        let percent = (p.done * 100).checked_div(p.total).unwrap_or(100);
+        if shown != Some(percent) {
+            shown = Some(percent);
+            eprint!("\r{percent:3} %");
+        }
+        true
+    }
+}
+
+fn print_problems(problems: &[Problem]) {
+    for problem in problems {
+        println!("  {}: {}", problem.path, problem.what);
+    }
+}
+
+fn finish_check(check: &CheckReport) -> Result<()> {
+    println!(
+        "Checked {} files and {} folders ({} bytes).",
+        check.files, check.folders, check.bytes
+    );
+    if check.problems.is_empty() {
+        println!("No problems found.");
+        return Ok(());
+    }
+    print_problems(&check.problems);
+    bail!("problems found: {}", check.problems.len())
 }
 
 fn report(verb: &str, stats: &Stats) {

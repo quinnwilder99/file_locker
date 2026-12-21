@@ -132,7 +132,10 @@ pub(crate) fn password_kek(
     let mut kek = SecretBytes::zeroed();
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(password, salt, &mut kek[..])
-        .map_err(|_| Error::InvalidKdf(*kdf))?;
+        .map_err(|e| match e {
+            argon2::Error::OutOfMemory => Error::Io(std::io::ErrorKind::OutOfMemory.into()),
+            _ => Error::InvalidKdf(*kdf),
+        })?;
     Ok(kek)
 }
 

@@ -552,3 +552,31 @@ fn not_a_vault() {
         Err(Error::NotAVault(_))
     ));
 }
+
+#[test]
+fn a_file_replaces_a_file_and_changes_leave_no_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    let (vault, _) = Vault::create(&root, b"pw", TEST_KDF).unwrap();
+    // Long names are stored differently, so try every combination.
+    let long = format!("/{}.txt", "n".repeat(200));
+    for (new, old) in [("/new", "/old"), ("/new", &long), (&long, "/old")] {
+        for (path, text) in [(new, "new text"), (old, "old text")] {
+            let mut file = vault.create_file(path).unwrap();
+            file.write_at(0, text.as_bytes()).unwrap();
+        }
+        vault.rename_with(new, old, true).unwrap();
+        assert!(vault.stat(new).is_err());
+        let mut file = vault.open_file(old).unwrap();
+        let mut buf = [0; 8];
+        file.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"new text");
+
+        // Changing saved contents uses a journal until the file is closed.
+        file.write_at(4, b"book").unwrap();
+        assert_eq!(fs::read_dir(root.join("journal")).unwrap().count(), 1);
+        drop(file);
+        assert_eq!(fs::read_dir(root.join("journal")).unwrap().count(), 0);
+        vault.remove(old).unwrap();
+    }
+}

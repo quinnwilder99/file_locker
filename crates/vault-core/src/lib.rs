@@ -3,11 +3,16 @@
 
 mod config;
 mod content;
+#[cfg(test)]
+mod crash_tests;
+mod disk;
 mod encoding;
 mod error;
 #[cfg(test)]
 mod format_vectors;
 mod fs_util;
+mod in_use;
+mod journal;
 mod keys;
 mod names;
 mod secret;
@@ -16,6 +21,8 @@ mod vault;
 pub use content::VaultFile;
 pub use error::{Error, Result};
 pub use keys::{KdfParams, RecoveryKey};
+pub use vault::care::{BackupReport, CheckReport, OnProgress, Problem, Progress};
+pub use vault::rekey::KeysReplaced;
 pub use vault::{Entry, EntryKind, Stats, Vault};
 
 /// Fills `buf` from the operating system's CSPRNG.

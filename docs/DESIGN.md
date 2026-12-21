@@ -77,6 +77,8 @@ MyVault/
        <hash>.flks/                  entry whose encrypted name is over 220 chars:
            name.flk                    the full encrypted name
            contents.flk | dir.id       the file contents, or the subdirectory's ID
+  journal/<id>.flj      undo data while a file is being changed; normally empty
+  rekey.json            only once the keys were replaced (see Replacing keys); not secret
 ```
 
 An empty directory's storage folder may be missing (git and some sync tools drop empty folders);
@@ -85,8 +87,11 @@ write (a `.tmp` file, an entry folder without `dir.id`, a `.flks` folder without
 ignored.
 
 `dir.id` is stored in clear (random 128-bit IDs, like Cryptomator). Someone with write access to
-the vault folder could swap two subfolders' IDs; names would then fail authentication on listing,
-so the swap is detected rather than silent.
+the vault folder can therefore swap two folders' contents, or make one folder show the contents
+of another: the names authenticate, because they are bound to the ID and not to the place where it is
+stored. This is as undetected as swapping two whole files (see the threat model); *Check* does report
+a folder that appears twice. A folder whose ID is that of a folder it is in would never end: it is
+refused, and deleting it removes only the false entry (see Damaged and hostile vaults).
 
 ## Crypto
 
@@ -106,7 +111,7 @@ Rules:
   locked with `VirtualLock` and zeroized before being freed. The crypto crates' own `zeroize`
   features are on, so AES/GHASH/CMAC key schedules and Argon2 working memory are wiped too.
   Short-lived copies (the unwrapped key buffer, typed passwords) are wiped but not page-locked.
-- Header and `vault.json` parsing must reject anything unexpected (fuzzed, see Milestones).
+- Header and `vault.json` parsing must reject anything unexpected (see Damaged and hostile vaults).
 - No custom crypto primitives; use vetted libraries only.
 
 ## User experience
@@ -158,7 +163,8 @@ The format is frozen by two kinds of test:
 ```
 crates/vault-core   library: vault format, keys, content and name encryption, random-access files
 crates/flk-mount    WinFsp file system over vault-core
-crates/flk          CLI: create, import [--replace], export, ls, rm, mv, passwd, recover, mount
+crates/flk          CLI: create, import [--replace], export, ls, rm, mv, check, backup, passwd, recover,
+                    new-recovery-key, replace-keys, mount
 ```
 
 Build and test: `cargo test --workspace`. CLI help: `cargo run -p flk -- --help`.
@@ -199,9 +205,31 @@ How Windows semantics map onto the vault:
 Not stored (yet): file attributes such as hidden, read-only or system; ACLs; alternate data streams;
 reparse points and hard links.
 
-Durability: a new file is not flushed to disk when created, and chunk rewrites are not atomic. An
-app's flush (`FlushFileBuffers`) syncs the file. A crash mid-write can leave the chunk being written
-failing authentication; the folder still lists, and opening that file reports the damage.
+**Crash safety.** Once a program has closed or flushed a file, its contents are on the disk, and
+later changes never put them at risk:
+- Before a chunk that is safely on disk is overwritten, its old encrypted bytes go into a journal
+  (`journal/<header nonce>.flj`) that is flushed first. After a crash, a power cut or an unplugged
+  drive, each chunk is taken from the file if it is intact there, else from the journal. Repairs
+  happen when the vault is unlocked, or when the file is opened.
+- The journal is emptied when the file is flushed: when a program asks for it, when the file is
+  closed, and at least every 30 seconds while it is being changed.
+- Growing a file claims the disk space first, and a failed write puts the old chunk back, so a full
+  disk does not damage what was there.
+- "Write a new file, then replace the old one" flushes the new file and replaces in one step.
+- Not promised, as on NTFS: contents never flushed (a new file still being written), and the old
+  contents of a file that a program emptied before rewriting it.
+
+Journals hold only ciphertext, and their records are authenticated. Someone who can write to the
+vault folder and kept an old journal could, at worst, cut a file short or put back older chunks;
+older versions of whole files are already undetected (see the threat model). The vault format is
+unchanged: versions without journals open the vault, but see a file whose change was interrupted
+as damaged.
+
+`crash_tests.rs` records every disk operation of random changes and replays each possible
+interruption: killed (all operations up to a point), power cut (unflushed writes missing or torn at
+4 KiB), interrupted repairs, and operations failing as on a full disk. `cargo test --release -p
+vault-core --lib -- --ignored soak` runs many more cases. `cli_mount.rs` kills a real mounted
+`flk` in the middle of writes. Real power cuts and real full disks have not been tried.
 
 Measured on the development machine (NVMe, release build, Defender on):
 
@@ -211,6 +239,10 @@ Measured on the development machine (NVMe, release build, Defender on):
 | Create 1,000 × 4 KB files | 0.35 s | 4.3 s (linear in count) |
 | List 3,000 files | 0.03 s (1,000) | 0.23 s |
 | 2,000 random 4 KB writes into a 256 MB file | 0.03 s | 0.6 s |
+
+Crash safety costs time on writes (2026-12-21, same machine, before → after): writing a new 256 MB
+file 0.63 → 0.87 s, rewriting it in place 0.56 → 1.25 s, creating 500 × 4 KB files 1.4 → 2.6 s,
+1,000 random 4 KB writes 0.34 → 1.6 s. Reading is unchanged. The table above is from before.
 
 Windows Defender scans every new random-looking file the first time it is opened (~8 ms on this
 machine). The vault already avoids reopening files it just created. Excluding the **vault folder**
@@ -277,6 +309,56 @@ Settings and the vault list live in `%APPDATA%\File Locker\settings.json` (no se
 `%LOCALAPPDATA%\File Locker\FileLocker.log`. A damaged settings file is kept as
 `settings.damaged.json` instead of being overwritten. Every new vault gets an `Unlock vault.flkvault` file.
 
+**Check** (`Vault::check_contents`, `flk check`) walks the vault without giving up at the first
+error, decrypts every file, and reports damage by path, items whose names cannot be read (such as
+a sync program's conflict copies), missing storage, and stored folders nothing leads to any more.
+It restores `vault.json` from its spare copy, or the other way round.
+
+**Backup** (`Vault::back_up`, `flk backup`) mirrors the encrypted files into a folder that is itself
+a vault, marked by `backup.json`. Rules:
+- The password is needed, because each file is authenticated before it goes into the backup.
+- Files are compared by content, not by size and date, which programs can set. Copies are written
+  under a temporary name, flushed, read back and compared (the read may come from Windows' cache).
+- Nothing is removed from the backup if the vault has any problem, or if more than half of the
+  backup (and over 20 files) would go.
+- Only an empty folder or an earlier backup of the same vault is written to. A folder without
+  `backup.json` could be a copy someone works in.
+- The vault must be locked, so that nothing changes meanwhile. The app sees to that; `flk` cannot
+  tell whether another process has the vault open.
+- Interrupted backups stay usable and are completed by the next one. There is one version per place.
+- After a password change, an existing backup opens with the old password until it is updated.
+- After the vault's keys were replaced, everything is copied next to the old files, then the backup's
+  `vault.json` is switched, then the old files go. If the vault is damaged, the backup stays as it was.
+
+**Replacing keys** (`vault/rekey.rs`). `Vault::replace_recovery_key` rewraps the master key under a
+new recovery key: enough for a lost key, not for a leaked one, because an old `vault.json` with the
+old recovery key still gives the master key. `Vault::replace_keys` is for leaks. An old copy also
+gives every file's own key, so rewrapping those would not help either: all contents and names are
+encrypted again under a new master key, file keys, folder IDs, password and recovery key.
+1. Refuse if anything in the vault is damaged, or if there is no room for a second copy.
+2. List the old and new storage folders in `rekey.json`. The new tree goes into the same `d/`;
+   its folders are named by a hash under the new key, so they do not clash with the old ones.
+3. Write the new tree. Each file is flushed, read back, decrypted and compared with the original by
+   hash. Then check that the new tree is complete and that the old one did not change meanwhile.
+4. Replace `vault.json` in one step. This is the switch.
+5. Save `vault.json.bak`, delete the old folders, clear the lists. This happens only if every folder
+   and entry of the new tree is there, and is finished at the next unlock if interrupted.
+
+Before step 4 the vault is as it was; leftovers are removed by the next attempt, not on unlocking,
+because a sync program may bring `rekey.json` to another PC before the new `vault.json`. Names in
+`rekey.json` are accepted only in the exact form of a storage folder, and a folder in use is never
+deleted. `rekey.json` also remembers the earlier root folders, to recognise older backups.
+
+Nothing else may have the vault open meanwhile. `in_use.rs` marks open vaults with named Windows
+objects that all File Locker processes on the PC see. Other PCs are not seen; changes they make
+before the switch are noticed and stop the replacement, later ones are not.
+
+Not covered: old files may be recoverable from the disk after deletion, and from copies elsewhere.
+They still need an old password or recovery key.
+
+`tests/rekey.rs` copies the vault at every step, as if killed there, and opens each copy; stops at
+every step; and does the same for backups. A real power cut or full disk has not been tried.
+
 Installer (Inno Setup, `scripts\build-installer.ps1`): per-machine install, bundles the official
 WinFsp 2.1 MSI (SHA-256 checked at build time) and runs it only if WinFsp is missing, registers
 `.flkvault` and the "Move into vault…" verb for files and folders, optional start at sign-in,
@@ -289,7 +371,41 @@ tests run next to the user's File Locker without touching it.
 GUI end-to-end tests (`scripts\gui-tests`) drive the real app through UI Automation: create a
 vault through the wizard, unlock / wrong password / lock, the open-files warning, hand-over from
 a second launch, settings and About, auto-lock on Windows lock, sleep, hotkey and folder removal,
-Move into vault (unlocking on the way), the tray menu, Enter and Esc, and Exit.
+Move into vault (unlocking on the way), the tray menu, check, back up, replacing keys, Enter and
+Esc, and Exit.
+
+### Damaged and hostile vaults
+
+A vault may lie on a USB stick, a share or a synced folder that others can write to, or come from
+someone else altogether. Whatever is in it, File Locker must not crash or hang, must never show
+anything but real contents, and must touch nothing outside the vault. Beyond authentication:
+
+- **Links.** File Locker never makes a symbolic link or junction in a vault, and follows none below
+  the vault's or backup's own folder. Otherwise a planted one could make a delete, or a backup
+  that removes extra files, reach the user's other files.
+- **Folder loops** are refused (see Vault layout).
+- **Names.** Names that Windows allows in no path (`C:x`, `a:b`, `a?`) cannot be created, are not
+  shown on the drive, and cannot be exported; `dest\C:x` would mean a file on drive C. Device names
+  and names ending in a dot or space cannot be exported either. Exporting never overwrites.
+- **Sizes.** `vault.json`, `dir.id` and `name.flk` are read only up to a small limit, and a file
+  cannot be made longer than 2^60 bytes, so that sizes never overflow.
+- **Password settings.** Whoever can write to `vault.json` can weaken the Argon2id settings. The
+  password then stops working, which may lead the user to reset it with the recovery key. The
+  settings are therefore not trusted after a recovery key: a new password gets at least the defaults.
+- **Damaged key slot.** One bad byte can disable the recovery key without anyone noticing. *Check*
+  compares `vault.json` with its spare copy, and while they differ a backup keeps its own.
+
+`vault/hostile_tests.rs` tries each of these, and then random damage: bit flips, cuts, insertions,
+mixed-up blocks, lost, doubled and moved files and folders, swapped folder IDs, and nonsense in the
+JSON files and in typed recovery keys, on whole vaults, interrupted files and parsers. After changing
+how anything is read from disk, run the long version:
+
+```
+cargo test --release -p vault-core --lib -- --ignored fuzz_
+```
+
+`FUZZ_SECONDS` limits each of the three tests by time and `FUZZ_FROM` sets the first seed; a failure
+names its seed.
 
 ## Open decisions
 
@@ -325,5 +441,6 @@ Move into vault (unlocking on the way), the tray menu, Enter and Esc, and Exit.
    machine (the development machine's permission policy blocked installing), code signing (so
    Windows SmartScreen will warn on first run), a Windows 11 top-level context-menu entry (needs a
    packaged shell extension; the classic entry is under "Show more options").
-4. **Hardening:** fuzz `vault.json` and file-header parsing, crash-consistency tests (power loss
-   mid-write), external review of the crypto design before any 1.0.
+4. **Hardening:** crash-safe changes with a journal ✅ (2026-12-21); check and verified backups ✅
+   (2026-12-21); replacing the master key and recovery key ✅ (2026-12-21); tests with damaged and hostile
+   vaults ✅ (2026-12-21); still to do: external review of the crypto design before any 1.0.

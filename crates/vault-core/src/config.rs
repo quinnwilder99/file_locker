@@ -1,22 +1,23 @@
 //! `vault.json`: format version, KDF parameters and key slots. Holds no secret
 //! in clear; a backup copy is written before every change.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_util::write_atomic;
-use crate::keys::KdfParams;
+use crate::fs_util::{read_small, write_atomic};
+use crate::keys::{self, KdfParams, MasterKey, RecoveryKey};
 use crate::{Error, Result};
 
 pub(crate) const CONFIG_FILE: &str = "vault.json";
 pub(crate) const BACKUP_FILE: &str = "vault.json.bak";
 const FORMAT: &str = "file_locker-vault";
 const FORMAT_VERSION: u32 = 1;
+/// Far more than any genuine `vault.json` holds.
+const MAX_LEN: u64 = 1 << 20;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VaultConfig {
     pub format: String,
@@ -62,8 +63,8 @@ impl VaultConfig {
         }
     }
 
-    fn read(root: &Path, file: &str) -> Result<Self> {
-        let bytes = match fs::read(root.join(file)) {
+    pub(crate) fn read(root: &Path, file: &str) -> Result<Self> {
+        let bytes = match read_small(&root.join(file), MAX_LEN) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::NotAVault(root.into()))
@@ -83,9 +84,39 @@ impl VaultConfig {
 
     /// Writes the backup first, then the main file, each atomically.
     pub(crate) fn save(&self, root: &Path) -> Result<()> {
-        let json = serde_json::to_vec_pretty(self).expect("config always serializes");
-        write_atomic(&root.join(BACKUP_FILE), &json)?;
-        write_atomic(&root.join(CONFIG_FILE), &json)
+        write_atomic(&root.join(BACKUP_FILE), &self.to_json())?;
+        self.save_main(root)
+    }
+
+    /// Writes only the main file: it is replaced or, on an error, stays as it was.
+    pub(crate) fn save_main(&self, root: &Path) -> Result<()> {
+        write_atomic(&root.join(CONFIG_FILE), &self.to_json())
+    }
+
+    pub(crate) fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(self).expect("config always serializes")
+    }
+
+    pub(crate) fn open_with_password(&self, password: &[u8]) -> Result<MasterKey> {
+        let slot = self.slot(SlotKind::Password)?;
+        let kek = keys::password_kek(password, &slot.salt, &self.kdf)?;
+        self.open_slot(slot, &kek).ok_or(Error::WrongPassword)
+    }
+
+    pub(crate) fn open_with_recovery_key(&self, recovery: &RecoveryKey) -> Result<MasterKey> {
+        let slot = self.slot(SlotKind::Recovery)?;
+        let kek = keys::recovery_kek(recovery, &slot.salt);
+        self.open_slot(slot, &kek).ok_or(Error::WrongRecoveryKey)
+    }
+
+    fn open_slot(&self, slot: &KeySlot, kek: &[u8; 32]) -> Option<MasterKey> {
+        let aad = slot_aad(slot.kind, &self.kdf);
+        keys::unwrap_master(kek, &slot.nonce, &slot.wrapped_key, &aad)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_bytes_for_test(json: &[u8]) -> Self {
+        serde_json::from_slice(json).unwrap()
     }
 
     pub(crate) fn slot(&self, kind: SlotKind) -> Result<&KeySlot> {

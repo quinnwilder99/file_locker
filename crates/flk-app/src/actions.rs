@@ -8,10 +8,18 @@ use crate::app::{App, LockResult};
 use crate::system::{apps_using, message_box, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
 
 /// [`lock_interactive`] on its own thread: waiting for open files to settle
-/// takes up to two seconds, which would freeze the caller's windows.
-pub fn lock_in_background(app: Arc<App>, path: PathBuf, owner: isize) {
+/// takes up to two seconds, which would freeze the caller's windows. Runs
+/// `then` if the vault ends up locked.
+pub fn lock_in_background(
+    app: Arc<App>,
+    path: PathBuf,
+    owner: isize,
+    then: impl FnOnce() + Send + 'static,
+) {
     std::thread::spawn(move || {
-        app.while_busy(&path, || lock_interactive(&app, &path, owner));
+        if app.while_busy(&path, || lock_interactive(&app, &path, owner)) == Some(true) {
+            then();
+        }
     });
 }
 

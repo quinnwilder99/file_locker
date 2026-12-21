@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use vault_core::Vault;
+use vault_core::{BackupReport, CheckReport, KeysReplaced, Problem, RecoveryKey, Vault};
 use zeroize::Zeroizing;
 
 use crate::app::{check_new_password, overlaps, password_strength, App, VaultView};
@@ -34,6 +34,8 @@ pub struct Ui {
     settings: SettingsDialog,
     mover: MoveDialog,
     about: AboutDialog,
+    care: CareDialog,
+    keys: KeysDialog,
     /// The vault list shown in the main window, updated row by row so that
     /// buttons are not recreated (and clicks not lost) on every refresh.
     rows: Rc<VecModel<VaultRow>>,
@@ -51,6 +53,12 @@ struct State {
     recovery_text: Zeroizing<String>,
     recover_path: Option<PathBuf>,
     password_path: Option<PathBuf>,
+    care_path: Option<PathBuf>,
+    care_cancel: Arc<AtomicBool>,
+    keys_path: Option<PathBuf>,
+    keys_cancel: Arc<AtomicBool>,
+    /// The new recovery key, until the user has saved it.
+    keys_text: Zeroizing<String>,
     move_sources: Vec<PathBuf>,
     move_targets: Vec<PathBuf>,
     move_cancel: Arc<AtomicBool>,
@@ -114,6 +122,8 @@ pub fn init(app: Arc<App>) -> Result<(), slint::PlatformError> {
         settings: SettingsDialog::new()?,
         mover: MoveDialog::new()?,
         about: AboutDialog::new()?,
+        care: CareDialog::new()?,
+        keys: KeysDialog::new()?,
         rows: Rc::new(VecModel::default()),
         state: RefCell::new(State::default()),
     });
@@ -125,6 +135,8 @@ pub fn init(app: Arc<App>) -> Result<(), slint::PlatformError> {
     wire_password(&ui);
     wire_settings(&ui);
     wire_move(&ui);
+    wire_care(&ui);
+    wire_keys(&ui);
     refresh_now(&ui);
     UI.with(|u| *u.borrow_mut() = Some(ui));
     Ok(())
@@ -189,6 +201,31 @@ pub fn request_exit() {
             );
             return;
         }
+        if ui.care.get_state() == CARE_RUNNING {
+            present(ui, "care", ui.care.window());
+            message_box(
+                hwnd(ui.care.window()),
+                "File Locker is still working",
+                "File Locker cannot exit while it checks or backs up a vault. Wait until it is done, or press Stop.",
+                MB_OK | system::MB_ICONWARNING,
+            );
+            return;
+        }
+        let why = match ui.keys.get_state() {
+            KEYS_RUNNING => Some("File Locker cannot exit while it replaces the keys of a vault. Wait until it is done, or press Stop."),
+            KEYS_DONE => Some(SAVE_NEW_KEY),
+            _ => None,
+        };
+        if let Some(why) = why {
+            present(ui, "keys", ui.keys.window());
+            message_box(
+                hwnd(ui.keys.window()),
+                "File Locker is not done yet",
+                why,
+                MB_OK | system::MB_ICONWARNING,
+            );
+            return;
+        }
         actions::lock_all_in_background(ui.app.clone(), 0, quit);
     });
 }
@@ -204,6 +241,8 @@ fn quit() {
             ui.settings.window(),
             ui.mover.window(),
             ui.about.window(),
+            ui.care.window(),
+            ui.keys.window(),
         ] {
             let _ = window.hide();
         }
@@ -224,6 +263,7 @@ fn refresh_now(ui: &Rc<Ui>) {
             unlocked: v.unlocked,
             drive: v.drive.into(),
             busy: v.busy,
+            backup: v.backup.into(),
         })
         .collect();
     ui.main.set_any_unlocked(rows.iter().any(|r| r.unlocked));
@@ -272,7 +312,7 @@ fn wire_main(ui: &Rc<Ui>) {
         with_ui(|ui| {
             if let Some(v) = vault_at(ui, i) {
                 status(ui, "", false);
-                actions::lock_in_background(ui.app.clone(), v.path, hwnd(ui.main.window()));
+                actions::lock_in_background(ui.app.clone(), v.path, hwnd(ui.main.window()), || {});
             }
         });
     });
@@ -287,11 +327,27 @@ fn wire_main(ui: &Rc<Ui>) {
             }
         });
     });
+    ui.main.on_check(|i| {
+        with_ui(|ui| start_care(ui, i, false));
+    });
+    ui.main.on_back_up(|i| {
+        with_ui(|ui| start_care(ui, i, true));
+    });
     ui.main.on_change_password(|i| {
         with_ui(|ui| {
             if let Some(v) = vault_at(ui, i) {
                 open_password(ui, v);
             }
+        });
+    });
+    ui.main.on_replace_keys(|i| {
+        with_ui(|ui| {
+            let Some(v) = vault_at(ui, i) else { return };
+            if ui.keys.get_state() != KEYS_READY {
+                present(ui, "keys", ui.keys.window());
+                return;
+            }
+            when_locked(ui, v, "replaces the keys of", open_keys);
         });
     });
     ui.main.on_remove(|i| {
@@ -405,7 +461,7 @@ fn wire_unlock(ui: &Rc<Ui>) {
                         finish_unlock(ui, result);
                     } else if result.is_ok() {
                         // Cancelled at the very last moment: undo it.
-                        actions::lock_in_background(ui.app.clone(), path, 0);
+                        actions::lock_in_background(ui.app.clone(), path, 0, || {});
                     }
                 });
             });
@@ -520,43 +576,20 @@ fn wire_create(ui: &Rc<Ui>) {
     ui.create.on_copy_key(|| {
         with_ui(|ui| {
             let text = ui.state.borrow().recovery_text.clone();
-            let ok = system::set_secret_clipboard(hwnd(ui.create.window()), &text);
-            ui.create.set_key_note(
-                if ok {
-                    "Copied. Now paste it somewhere safe."
-                } else {
-                    "Could not copy."
-                }
-                .into(),
-            );
+            let d = &ui.create;
+            d.set_key_note(copy_recovery_key(hwnd(d.window()), &text).into());
         });
     });
     ui.create.on_save_key(|| {
         with_ui(|ui| {
-            let name = ui.create.get_name().to_string();
-            let Some(file) = rfd::FileDialog::new()
-                .set_title("Save the recovery key")
-                .set_file_name(format!("{} recovery key.txt", name.trim()))
-                .add_filter("Text file", &["txt"])
-                .save_file()
-            else {
-                return;
+            let d = &ui.create;
+            let (path, text) = {
+                let st = ui.state.borrow();
+                let path = st.created.as_ref().map(|(p, _)| p.clone());
+                (path.unwrap_or_default(), st.recovery_text.clone())
             };
-            let path = ui
-                .state
-                .borrow()
-                .created
-                .as_ref()
-                .map(|(p, _)| p.display().to_string())
-                .unwrap_or_default();
-            let text = Zeroizing::new(format!(
-                "File Locker recovery key\r\n\r\nVault: {}\r\nFolder: {path}\r\n\r\nRecovery key:\r\n{}\r\n\r\nUse it in File Locker with \"Forgot password?\" to set a new password.\r\nKeep this file somewhere safe and away from the vault.\r\n",
-                name.trim(),
-                ui.state.borrow().recovery_text.as_str()
-            ));
-            match std::fs::write(&file, text.as_bytes()) {
-                Ok(()) => ui.create.set_key_note("Saved.".into()),
-                Err(e) => error_box(hwnd(ui.create.window()), &format!("Could not save the file: {e}")),
+            if save_recovery_key(hwnd(d.window()), d.get_name().trim(), &path, &text) {
+                d.set_key_note("Saved.".into());
             }
         });
     });
@@ -594,22 +627,60 @@ fn wire_create(ui: &Rc<Ui>) {
     });
 }
 
-fn finish_create(ui: &Rc<Ui>, result: Result<(PathBuf, Vault, vault_core::RecoveryKey), String>) {
+/// A recovery key in two lines.
+fn key_lines(text: &str) -> (SharedString, SharedString) {
+    let groups: Vec<&str> = text.split('-').collect();
+    let (first, second) = groups.split_at(groups.len().div_ceil(2));
+    (first.join("-").into(), second.join("-").into())
+}
+
+/// Returns what to tell the user.
+fn copy_recovery_key(owner: isize, text: &str) -> &'static str {
+    if system::set_secret_clipboard(owner, text) {
+        "Copied. Now paste it somewhere safe."
+    } else {
+        "Could not copy."
+    }
+}
+
+/// Asks where to save the recovery key. Returns whether it was saved.
+fn save_recovery_key(owner: isize, name: &str, vault: &Path, key: &str) -> bool {
+    let Some(file) = rfd::FileDialog::new()
+        .set_title("Save the recovery key")
+        .set_file_name(format!("{name} recovery key.txt"))
+        .add_filter("Text file", &["txt"])
+        .save_file()
+    else {
+        return false;
+    };
+    let text = Zeroizing::new(format!(
+        "File Locker recovery key\r\n\r\nVault: {name}\r\nFolder: {}\r\n\r\nRecovery key:\r\n{key}\r\n\r\nUse it in File Locker with \"Forgot password?\" to set a new password.\r\nKeep this file somewhere safe and away from the vault.\r\n",
+        vault.display(),
+    ));
+    match std::fs::write(&file, text.as_bytes()) {
+        Ok(()) => true,
+        Err(e) => {
+            error_box(owner, &format!("Could not save the file: {e}"));
+            false
+        }
+    }
+}
+
+fn finish_create(ui: &Rc<Ui>, result: Result<(PathBuf, Vault, RecoveryKey), String>) {
     let d = &ui.create;
     d.set_busy(false);
     match result {
         Ok((root, vault, key)) => {
             let text = key.to_display_string();
-            let groups: Vec<&str> = text.split('-').collect();
-            let half = groups.len().div_ceil(2);
-            d.set_key_line_1(groups[..half].join("-").into());
-            d.set_key_line_2(groups[half..].join("-").into());
+            let (line_1, line_2) = key_lines(&text);
+            d.set_key_line_1(line_1);
+            d.set_key_line_2(line_2);
             d.set_password("".into());
             d.set_confirm("".into());
             d.set_saved(false);
             d.set_page(1);
             let mut st = ui.state.borrow_mut();
-            st.recovery_text = Zeroizing::new(text.to_string());
+            st.recovery_text = text;
             st.created = Some((root, vault));
         }
         Err(e) => d.set_error(e.into()),
@@ -1087,4 +1158,478 @@ fn finish_move(ui: &Rc<Ui>, vault: &str, drive: &str, report: Report) {
     if moved > 0 && ui.app.settings().open_explorer {
         system::open_in_explorer(&format!("{drive}\\"));
     }
+}
+
+// ---------------------------------------------------------------- check and back up
+
+const CARE_READY: i32 = 0;
+const CARE_RUNNING: i32 = 1;
+const CARE_DONE: i32 = 2;
+
+/// Opens the check or backup window, first locking the vault if need be.
+fn start_care(ui: &Rc<Ui>, index: i32, backup: bool) {
+    let Some(v) = vault_at(ui, index) else { return };
+    if ui.care.get_state() == CARE_RUNNING {
+        present(ui, "care", ui.care.window());
+        return;
+    }
+    let doing = if backup { "backs up" } else { "checks" };
+    when_locked(ui, v, doing, move |ui, path| open_care(ui, path, backup));
+}
+
+/// Runs `then` once the vault is locked, asking first if it is not.
+fn when_locked(
+    ui: &Rc<Ui>,
+    v: VaultView,
+    doing: &str,
+    then: impl FnOnce(&Rc<Ui>, PathBuf) + Send + 'static,
+) {
+    if !v.unlocked {
+        then(ui, v.path);
+        return;
+    }
+    let text = format!(
+        "“{}” has to be locked while File Locker {doing} it.\n\nLock it now?",
+        v.name
+    );
+    let owner = hwnd(ui.main.window());
+    let style = system::MB_YESNO | MB_ICONINFORMATION;
+    if message_box(owner, "Lock the vault first", &text, style) == system::IDYES {
+        let path = v.path.clone();
+        actions::lock_in_background(ui.app.clone(), v.path, owner, move || {
+            post(move |ui| then(ui, path));
+        });
+    }
+}
+
+/// Shows progress a few times a second, until `cancel` is set.
+fn reporter(
+    cancel: Arc<AtomicBool>,
+    show: fn(&Ui, f32, String),
+) -> impl FnMut(&vault_core::Progress) -> bool {
+    let mut last = Instant::now() - Duration::from_secs(1);
+    move |p| {
+        if last.elapsed() >= Duration::from_millis(100) {
+            last = Instant::now();
+            let (fraction, current) = (p.done as f32 / p.total.max(1) as f32, p.current.clone());
+            post(move |ui| show(ui, fraction, current));
+        }
+        !cancel.load(Ordering::Relaxed)
+    }
+}
+
+fn open_care(ui: &Rc<Ui>, path: PathBuf, backup: bool) {
+    let d = &ui.care;
+    if d.get_state() == CARE_RUNNING {
+        present(ui, "care", d.window());
+        return;
+    }
+    let entry = ui.app.entry(&path);
+    let folder = entry.as_ref().and_then(|e| e.backup.clone());
+    d.set_vault_name(entry.map(|e| e.name).unwrap_or_default().into());
+    d.set_backup(backup);
+    d.set_password("".into());
+    d.set_error("".into());
+    d.set_status("".into());
+    d.set_progress(0.0);
+    d.set_state(CARE_READY);
+    set_backup_folder(d, &path, folder.as_deref());
+    ui.state.borrow_mut().care_path = Some(path);
+    present(ui, "care", d.window());
+    d.invoke_focus_first();
+}
+
+fn on_same_drive(a: &Path, b: &Path) -> bool {
+    let drive = |p: &Path| {
+        p.components()
+            .next()
+            .map(|c| c.as_os_str().to_ascii_uppercase())
+    };
+    drive(a) == drive(b)
+}
+
+fn set_backup_folder(d: &CareDialog, vault: &Path, folder: Option<&Path>) {
+    d.set_same_drive(folder.is_some_and(|f| on_same_drive(f, vault)));
+    d.set_location(
+        folder
+            .map(|f| f.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+}
+
+fn close_care(ui: &Ui) {
+    if ui.care.get_state() != CARE_RUNNING {
+        ui.care.set_password("".into());
+        let _ = ui.care.hide();
+    }
+}
+
+fn wire_care(ui: &Rc<Ui>) {
+    ui.care.on_browse(|| {
+        with_ui(|ui| {
+            let Some(path) = ui.state.borrow().care_path.clone() else {
+                return;
+            };
+            if let Some(picked) = rfd::FileDialog::new()
+                .set_title("Choose where to keep the backup, best on another drive")
+                .pick_folder()
+            {
+                set_backup_folder(&ui.care, &path, Some(&App::backup_folder(&path, &picked)));
+            }
+        });
+    });
+    ui.care.on_location_edited(|text| {
+        with_ui(|ui| {
+            if let Some(vault) = &ui.state.borrow().care_path {
+                ui.care
+                    .set_same_drive(on_same_drive(Path::new(text.trim()), vault));
+            }
+        });
+    });
+    ui.care.on_run(|password, location| {
+        with_ui(|ui| {
+            let d = &ui.care;
+            let Some(path) = ui.state.borrow().care_path.clone() else {
+                return;
+            };
+            let backup = d.get_backup();
+            if backup && !Path::new(location.trim()).is_absolute() {
+                d.set_error("Choose a folder for the backup, such as E:\\Vault backup.".into());
+                return;
+            }
+            let password = Zeroizing::new(password.to_string());
+            let dest = PathBuf::from(location.trim());
+            let cancel = Arc::new(AtomicBool::new(false));
+            ui.state.borrow_mut().care_cancel = cancel.clone();
+            d.set_password("".into());
+            d.set_error("".into());
+            d.set_status("Unlocking…".into());
+            d.set_progress(0.0);
+            d.set_state(CARE_RUNNING);
+            let app = ui.app.clone();
+            spawn(move || {
+                let on_progress = &mut reporter(cancel, |ui, fraction, current| {
+                    ui.care.set_progress(fraction);
+                    ui.care.set_status(format!("Reading {current}").into());
+                });
+                let result = if backup {
+                    app.back_up(&path, password.as_bytes(), &dest, on_progress)
+                        .map(|report| describe_backup(&report, &dest))
+                } else {
+                    app.check_vault(&path, password.as_bytes(), on_progress)
+                        .map(|report| describe_check(&report))
+                };
+                post(move |ui| finish_care(ui, result));
+            });
+        });
+    });
+    ui.care.on_stop(|| {
+        with_ui(|ui| {
+            ui.state.borrow().care_cancel.store(true, Ordering::Relaxed);
+            ui.care.set_status("Stopping…".into());
+        });
+    });
+    ui.care.on_dismiss(|| {
+        with_ui(|ui| close_care(ui));
+    });
+    ui.care.window().on_close_requested(|| {
+        with_ui(|ui| {
+            if ui.care.get_state() == CARE_RUNNING {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            close_care(ui);
+            slint::CloseRequestResponse::HideWindow
+        })
+        .unwrap_or_default()
+    });
+}
+
+fn finish_care(ui: &Rc<Ui>, result: Result<(String, bool), String>) {
+    let d = &ui.care;
+    match result {
+        Ok((text, bad)) => {
+            d.set_state(CARE_DONE);
+            d.set_status(text.into());
+            d.set_status_is_error(bad);
+        }
+        Err(e) => {
+            d.set_state(CARE_READY);
+            d.set_status("".into());
+            d.set_error(e.into());
+            d.invoke_focus_first();
+        }
+    }
+    present(ui, "care", d.window());
+}
+
+fn count(n: u64, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// What to tell the user, and whether it is bad news.
+fn describe_check(report: &CheckReport) -> (String, bool) {
+    if report.cancelled {
+        return ("Stopped before the end.".into(), false);
+    }
+    let mut text = String::new();
+    for what in &report.repaired {
+        text.push_str(&format!("Repaired: {what}.\n"));
+    }
+    if report.problems.is_empty() {
+        text.push_str(&format!(
+            "No problems found. Checked {}: everything can be read and is intact.",
+            count(report.files, "file")
+        ));
+        return (text, false);
+    }
+    text.push_str(&format!(
+        "{} found in {}. Restore what is damaged from a backup, if you have one.\n",
+        count(report.problems.len() as u64, "problem"),
+        count(report.files, "file"),
+    ));
+    append_problems(&mut text, &report.problems);
+    (text, true)
+}
+
+fn describe_backup(report: &BackupReport, dest: &Path) -> (String, bool) {
+    let check = &report.check;
+    if check.cancelled {
+        return (
+            "Stopped before the end. Run the backup again to complete it.".into(),
+            false,
+        );
+    }
+    if report.kept_old_keys {
+        let mut text = String::from(
+            "The backup was not updated. The keys of the vault were replaced since the last backup, but the vault is damaged, so the backup keeps all its files and still opens with the old password.\n",
+        );
+        append_problems(&mut text, &check.problems);
+        return (text, true);
+    }
+    let mut text = format!(
+        "Backed up and verified in {}.\n{} copied, {} unchanged.",
+        dest.display(),
+        count(report.copied, "file"),
+        report.unchanged,
+    );
+    if !check.problems.is_empty() {
+        text.push_str(&format!(
+            "\n\nThe vault has {}. Damaged files were not copied; the backup keeps their last good copy, if it had one.\n",
+            count(check.problems.len() as u64, "problem"),
+        ));
+        append_problems(&mut text, &check.problems);
+    } else if report.kept > 0 {
+        text.push_str(&format!(
+            "\n\nMore than half of the files in the backup are no longer in the vault. In case that was a mistake, the backup still has them ({}). For a backup without them, choose a new folder.",
+            count(report.kept, "stored file"),
+        ));
+    }
+    (text, !check.problems.is_empty())
+}
+
+/// Lists the first problems.
+fn append_problems(text: &mut String, problems: &[Problem]) {
+    const SHOWN: usize = 50;
+    for (i, problem) in problems.iter().enumerate() {
+        let line = if problem.path.is_empty() {
+            problem.what.clone()
+        } else {
+            format!("{}: {}", problem.path, problem.what)
+        };
+        if i < SHOWN {
+            text.push_str(&format!("• {line}\n"));
+        }
+    }
+    if problems.len() > SHOWN {
+        text.push_str(&format!("…and {} more\n", problems.len() - SHOWN));
+    }
+}
+
+// ---------------------------------------------------------------- replace keys
+
+const KEYS_READY: i32 = 0;
+const KEYS_RUNNING: i32 = 1;
+const KEYS_DONE: i32 = 2;
+
+const SAVE_NEW_KEY: &str = "The old recovery key no longer works. Save the new one, then tick “I saved my recovery key” and press Finish.\n\nWithout it, a forgotten password means losing your files.";
+
+fn open_keys(ui: &Rc<Ui>, path: PathBuf) {
+    let d = &ui.keys;
+    if d.get_state() != KEYS_READY {
+        present(ui, "keys", d.window());
+        return;
+    }
+    let entry = ui.app.entry(&path);
+    d.set_vault_name(entry.map(|e| e.name).unwrap_or_default().into());
+    d.set_everything(false);
+    d.set_error("".into());
+    clear_keys_passwords(ui);
+    ui.state.borrow_mut().keys_path = Some(path);
+    present(ui, "keys", d.window());
+    d.invoke_focus_first();
+}
+
+fn clear_keys_passwords(ui: &Ui) {
+    let d = &ui.keys;
+    d.set_current("".into());
+    d.set_password("".into());
+    d.set_confirm("".into());
+}
+
+fn wire_keys(ui: &Rc<Ui>) {
+    ui.keys.on_run(|current, everything, password, confirm| {
+        with_ui(|ui| {
+            let d = &ui.keys;
+            let Some(path) = ui.state.borrow().keys_path.clone() else {
+                return;
+            };
+            let password = Zeroizing::new(password.to_string());
+            if everything {
+                if let Err(e) = check_new_password(&password, &confirm) {
+                    d.set_error(e.into());
+                    return;
+                }
+            }
+            let current = Zeroizing::new(current.to_string());
+            let cancel = Arc::new(AtomicBool::new(false));
+            ui.state.borrow_mut().keys_cancel = cancel.clone();
+            d.set_error("".into());
+            d.set_status("Unlocking…".into());
+            d.set_progress(0.0);
+            d.set_state(KEYS_RUNNING);
+            let app = ui.app.clone();
+            spawn(move || {
+                let result = if everything {
+                    let on_progress = &mut reporter(cancel, |ui, fraction, current| {
+                        let text = if current.is_empty() {
+                            "Deleting the files with the old keys…".into()
+                        } else {
+                            format!("Encrypting {current}")
+                        };
+                        ui.keys.set_progress(fraction);
+                        ui.keys.set_status(text.into());
+                    });
+                    app.replace_keys(&path, current.as_bytes(), password.as_bytes(), on_progress)
+                } else {
+                    app.replace_recovery_key(&path, current.as_bytes())
+                        .map(|key| KeysReplaced {
+                            recovery: Some(key),
+                            ..KeysReplaced::default()
+                        })
+                };
+                post(move |ui| finish_replacing(ui, result, everything));
+            });
+        });
+    });
+    ui.keys.on_stop(|| {
+        with_ui(|ui| {
+            ui.state.borrow().keys_cancel.store(true, Ordering::Relaxed);
+            ui.keys.set_status("Stopping…".into());
+        });
+    });
+    ui.keys.on_copy_key(|| {
+        with_ui(|ui| {
+            let d = &ui.keys;
+            let text = ui.state.borrow().keys_text.clone();
+            d.set_key_note(copy_recovery_key(hwnd(d.window()), &text).into());
+        });
+    });
+    ui.keys.on_save_key(|| {
+        with_ui(|ui| {
+            let d = &ui.keys;
+            let (path, text) = {
+                let st = ui.state.borrow();
+                (
+                    st.keys_path.clone().unwrap_or_default(),
+                    st.keys_text.clone(),
+                )
+            };
+            if save_recovery_key(hwnd(d.window()), &d.get_vault_name(), &path, &text) {
+                d.set_key_note("Saved.".into());
+            }
+        });
+    });
+    ui.keys.on_finish(|| {
+        with_ui(|ui| close_keys(ui));
+    });
+    ui.keys.on_dismiss(|| {
+        with_ui(|ui| close_keys(ui));
+    });
+    ui.keys.window().on_close_requested(|| {
+        with_ui(|ui| {
+            let d = &ui.keys;
+            match d.get_state() {
+                KEYS_RUNNING => return slint::CloseRequestResponse::KeepWindowShown,
+                KEYS_DONE if !d.get_saved() => {
+                    message_box(
+                        hwnd(d.window()),
+                        "Save your recovery key",
+                        SAVE_NEW_KEY,
+                        MB_OK | system::MB_ICONWARNING,
+                    );
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+                _ => close_keys(ui),
+            }
+            slint::CloseRequestResponse::HideWindow
+        })
+        .unwrap_or_default()
+    });
+}
+
+fn finish_replacing(ui: &Rc<Ui>, result: Result<KeysReplaced, String>, everything: bool) {
+    let d = &ui.keys;
+    let error = match result {
+        Ok(KeysReplaced {
+            recovery: Some(key),
+            leftovers,
+            ..
+        }) => {
+            clear_keys_passwords(ui);
+            let text = key.to_display_string();
+            let (line_1, line_2) = key_lines(&text);
+            d.set_key_line_1(line_1);
+            d.set_key_line_2(line_2);
+            d.set_key_note("".into());
+            d.set_saved(false);
+            let status = if !everything {
+                "The old recovery key no longer opens this vault. Your password is unchanged."
+            } else if leftovers {
+                "Everything is encrypted with new keys, but some old files could not be deleted yet. File Locker tries again when you next unlock the vault. Then back up again."
+            } else {
+                "Everything is encrypted with new keys. Backups and other copies made before still open with the old password and recovery key: back up again, and delete copies you no longer need."
+            };
+            d.set_status(status.into());
+            ui.state.borrow_mut().keys_text = text;
+            d.set_state(KEYS_DONE);
+            present(ui, "keys", d.window());
+            return;
+        }
+        Ok(report) if report.cancelled => {
+            "Stopped. The vault is as it was, with its old keys.".to_string()
+        }
+        Ok(report) => {
+            let mut text = String::from(
+                "The keys were not replaced, because the vault is damaged and what is damaged would be lost. Restore it from a backup or delete it, then try again.\n",
+            );
+            append_problems(&mut text, &report.problems);
+            text
+        }
+        Err(e) => e,
+    };
+    d.set_state(KEYS_READY);
+    d.set_error(error.into());
+    present(ui, "keys", d.window());
+    d.invoke_focus_first();
+}
+
+fn close_keys(ui: &Ui) {
+    let d = &ui.keys;
+    let _ = d.hide();
+    clear_keys_passwords(ui);
+    d.set_key_line_1("".into());
+    d.set_key_line_2("".into());
+    d.set_state(KEYS_READY);
+    ui.state.borrow_mut().keys_text = Zeroizing::default();
 }

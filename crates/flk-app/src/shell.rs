@@ -263,8 +263,12 @@ unsafe extern "system" fn window_proc(
         WM_COPYDATA => {
             let data = &*(lparam as *const COPYDATASTRUCT);
             if data.dwData == COPYDATA_ARGS {
-                let units =
-                    std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2);
+                // Any program can send this. Without data the pointer may be null.
+                let units = if data.lpData.is_null() {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2)
+                };
                 let text = String::from_utf16_lossy(units);
                 let args: Vec<String> = if text.is_empty() {
                     Vec::new()
@@ -542,7 +546,12 @@ fn run_command(hwnd: HWND, command: u32, vaults: &[crate::app::VaultView]) {
                 ACTION_UNLOCK => ui::show_unlock(vault.path.clone()),
                 ACTION_OPEN => crate::system::open_in_explorer(&format!("{}\\", vault.drive)),
                 ACTION_LOCK => {
-                    actions::lock_in_background(app().clone(), vault.path.clone(), hwnd as isize);
+                    actions::lock_in_background(
+                        app().clone(),
+                        vault.path.clone(),
+                        hwnd as isize,
+                        || {},
+                    );
                 }
                 _ => {}
             }

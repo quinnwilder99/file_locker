@@ -84,6 +84,34 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rejects new names that Windows does not allow in any path. A vault from
+/// someone else can still hold them, so also check before giving a stored name
+/// to Windows: `C:x` in a folder means a file on drive C, not in that folder.
+pub(crate) fn validate_new_name(name: &str) -> Result<()> {
+    validate_name(name)?;
+    if name.contains(|c: char| c < ' ' || "<>:\"|?*".contains(c)) {
+        return Err(Error::InvalidName(name.into()));
+    }
+    Ok(())
+}
+
+/// Rejects names under which Windows would write to something other than a
+/// file of that name: it drops dots and spaces at the end, and some names
+/// stand for devices.
+pub(crate) fn validate_export_name(name: &str) -> Result<()> {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    validate_new_name(name)?;
+    let upper = name.to_uppercase();
+    let port = upper
+        .strip_prefix("COM")
+        .or(upper.strip_prefix("LPT"))
+        .is_some_and(|n| n.chars().count() == 1 && n.contains(|c| "0123456789¹²³".contains(c)));
+    if name.ends_with(['.', ' ']) || port || DEVICES.contains(&upper.as_str()) {
+        return Err(Error::InvalidName(name.into()));
+    }
+    Ok(())
+}
+
 /// Storage folder for a vault folder ID, relative to the vault root:
 /// `d/<2 chars>/<30 chars>`, from a keyed hash so the tree shape is not linkable to IDs.
 pub(crate) fn dir_storage_path(key: &[u8; 32], dir_id: &str) -> PathBuf {

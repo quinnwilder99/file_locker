@@ -300,6 +300,8 @@ impl FileSystemContext for VaultFs {
     }
 
     fn close(&self, context: Handle) {
+        // Writes from memory-mapped files can arrive after the cleanup.
+        flush_closed(&context);
         self.release(context);
     }
 
@@ -340,10 +342,14 @@ impl FileSystemContext for VaultFs {
 
     fn cleanup(&self, context: &Handle, _file_name: Option<&U16CStr>, flags: u32) {
         if flags & CLEANUP_DELETE == 0 {
+            // Once a program has closed a file, it is safe on disk.
+            flush_closed(context);
             return;
         }
         // Close the encrypted file first so it can be removed straight away.
-        context.entry.file.lock().unwrap().take();
+        if let Some(file) = context.entry.file.lock().unwrap().take() {
+            file.discard();
+        }
         let path = context.path();
         if let Err(e) = self.vault.remove(&path) {
             log::warn!("deleting {path}: {e}");
@@ -418,6 +424,12 @@ impl FileSystemContext for VaultFs {
                 }
             }
             for entry in entries {
+                if !allowed_in_windows(&entry.name) {
+                    // Programs trust what a folder lists. `C:x` joined to a
+                    // folder's path would lead them to drive C.
+                    log::warn!("not showing {:?} in {path}: not a valid name", entry.name);
+                    continue;
+                }
                 let mut info = DirInfo::<255>::new();
                 fill(
                     info.file_info_mut(),
@@ -461,7 +473,21 @@ impl FileSystemContext for VaultFs {
                 {
                     return Err(nt(STATUS_ACCESS_DENIED));
                 }
-                self.vault.remove(&existing).map_err(to_nt)?;
+                // Programs save safely by writing a new file and putting it in
+                // the old one's place. Flush the new one, then replace the old
+                // one in a single step, so that a crash leaves one of them.
+                if let Some(file) = context.entry.file.lock().unwrap().as_mut() {
+                    file.sync().map_err(to_nt)?;
+                }
+                self.vault
+                    .rename_with(&from, &existing, true)
+                    .map_err(to_nt)?;
+                self.rekey(&from, &existing);
+                if existing != to {
+                    self.vault.rename(&existing, &to).map_err(to_nt)?;
+                    self.rekey(&existing, &to);
+                }
+                return Ok(());
             }
         }
         self.vault.rename(&from, &to).map_err(to_nt)?;
@@ -568,6 +594,16 @@ impl FileSystemContext for VaultFs {
     }
 }
 
+/// Flushes a file whose handle is being closed. Windows has no way to report
+/// a failure at this point, so it is logged.
+fn flush_closed(handle: &Handle) {
+    if let Some(file) = handle.entry.file.lock().unwrap().as_mut() {
+        if let Err(e) = file.sync() {
+            log::error!("saving {} failed: {e}", handle.path());
+        }
+    }
+}
+
 /// Every entry is also marked not-content-indexed, so Windows Search does not
 /// copy vault contents into its (unencrypted) index on the system drive.
 fn attributes(kind: EntryKind) -> u32 {
@@ -603,6 +639,12 @@ fn file_index(path: &str) -> u64 {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
     hash.max(1)
+}
+
+/// Windows never asks for other names, but a vault made by someone else could
+/// hold them.
+fn allowed_in_windows(name: &str) -> bool {
+    !name.contains(|c: char| c < ' ' || "<>:\"|?*".contains(c))
 }
 
 /// `\dir\file` → `/dir/file`.
@@ -652,6 +694,14 @@ mod tests {
         assert_eq!(join("/", "x"), "/x");
         assert_eq!(join("/a", "x"), "/a/x");
         assert_eq!(fold("/Docs/Résumé"), "/DOCS/RÉSUMÉ");
+    }
+
+    #[test]
+    fn names_that_mislead_programs_are_not_shown() {
+        assert!(allowed_in_windows("Résumé (1), final.txt"));
+        for name in ["C:evil", "a:b", "a?", "tab\t"] {
+            assert!(!allowed_in_windows(name));
+        }
     }
 
     #[test]

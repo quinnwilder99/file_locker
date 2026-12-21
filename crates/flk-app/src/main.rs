@@ -97,6 +97,16 @@ fn main() {
         );
     }
     dispatch(command);
+    let due = app.backups_due();
+    if !due.is_empty() {
+        shell::notify(
+            "Time for a backup",
+            &format!(
+                "Not backed up for over a month: {}. Open File Locker and choose “Back up vault” in the vault's ••• menu.",
+                due.join(", ")
+            ),
+        );
+    }
 
     if let Err(e) = slint::run_event_loop_until_quit() {
         log::error!("event loop: {e}");

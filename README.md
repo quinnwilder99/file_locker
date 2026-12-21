@@ -47,6 +47,31 @@ Files that change during the move are kept.
 **Forgot your password?** Choose *Unlock*, then *Forgot password?*, enter your recovery key
 and a new password.
 
+**Back up a vault:** *•••* next to the vault, then *Back up vault…*, and choose a place on another
+drive. The backup is encrypted like the vault and is itself a vault: to restore, copy its folder
+back and add it with *Add existing…*, or unlock it and copy out what you need. Backing up again to
+the same place copies only what changed. Files are checked before they go into the backup, so a
+damaged file never replaces a good copy. Do not work inside a backup: the next one overwrites it.
+File Locker shows when each vault was last backed up, and reminds you after a month.
+
+A backup follows the vault, including files you deleted. For older versions, keep backups in two
+places and use them in turn.
+
+**Check a vault:** *•••*, then *Check vault…* reads every file and lists any that are damaged. Do it
+now and then, and after a crash or disk trouble.
+
+**Replace the keys:** *•••*, then *Replace keys…*.
+- *You lost the recovery key:* enter your password to get a new one. The old one stops working.
+- *Someone may know your password or recovery key:* tick that box and choose a new password.
+  Changing the password alone is not enough then, because whoever has an old copy of the vault could
+  still work out how to read the new one. This encrypts everything again, which took 26 seconds for
+  1 GB on the development PC, and needs free space for a second copy meanwhile. The vault stays as it
+  was until the new copy is complete and checked, so it can be interrupted at any time.
+
+Copies made earlier still open with the old password and recovery key: back up again afterwards, and
+delete old copies you do not need, including versions kept by a cloud service. If the vault is in a
+synced folder, lock it on your other PCs first and let syncing finish before and after.
+
 **Change the password:** *•••* next to the vault, then *Change password…*. Your files are not
 re-encrypted and the recovery key stays the same.
 
@@ -59,6 +84,9 @@ File Locker there, and double-click *Unlock vault* in it (or use *Add existing�
   folder, a stolen laptop or USB stick, or another operating system sees only scrambled data.
 - Your password is never stored. Unlocking takes about a second on purpose, which makes
   guessing passwords slow.
+- Files you have saved survive a crash, a power cut or a full disk while they are being changed:
+  File Locker repairs interrupted changes the next time you unlock the vault. This does not
+  replace a backup, which you still need against a failing disk or a lost PC.
 - While a vault is unlocked, anything running on the PC can read its drive, the same as with
   BitLocker. Lock it when you step away (or let File Locker do it automatically).
 - Windows and apps can keep their own copies of things you open while a vault is unlocked:
@@ -91,7 +119,8 @@ WinFsp stays installed (other programs may use it) and can be removed separately
 ## Command line
 
 `flk.exe` (installed next to File Locker) does everything without a window: `create`,
-`import`, `export`, `ls`, `rm`, `mv`, `passwd`, `recover` and `mount`. Run `flk --help`.
+`import`, `export`, `ls`, `rm`, `mv`, `check`, `backup`, `passwd`,
+`recover`, `new-recovery-key`, `replace-keys` and `mount`. Run `flk --help`.
 
 ## For developers
 

@@ -3,7 +3,7 @@
 
 import {
     Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ProgressIndicator, SpinBox, Spinner,
-    Switch, AboutSlint,
+    ScrollView, Switch, AboutSlint,
 } from "std-widgets.slint";
 
 export struct VaultRow {
@@ -12,6 +12,7 @@ export struct VaultRow {
     unlocked: bool,
     drive: string,
     busy: bool,
+    backup: string,
 }
 
 global Theme {
@@ -177,19 +178,92 @@ component RowButton inherits VerticalLayout {
     }
 }
 
+// A new recovery key, with ways to keep it, and the promise that it was kept.
+component RecoveryKeyPanel inherits VerticalLayout {
+    in property <string> line-1;
+    in property <string> line-2;
+    in property <string> note;
+    in-out property <bool> saved;
+    callback copy;
+    callback save;
+    spacing: 12px;
+    Rectangle {
+        border-radius: 6px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 4px;
+            Text {
+                text: root.line-1;
+                font-family: "Consolas";
+                font-size: 15px;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: root.line-2;
+                font-family: "Consolas";
+                font-size: 15px;
+                horizontal-alignment: center;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        RowButton {
+            text: "Copy";
+            clicked => {
+                root.copy();
+            }
+        }
+
+        RowButton {
+            text: "Save to a file…";
+            clicked => {
+                root.save();
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.note;
+                font-size: 12px;
+                color: Theme.success;
+            }
+        }
+    }
+
+    Note {
+        text: "Keep it away from this computer: print it, or save it to a USB stick or a password manager.";
+    }
+
+    CheckBox {
+        text: "I saved my recovery key somewhere safe";
+        checked <=> root.saved;
+    }
+}
+
 component VaultCard inherits Rectangle {
     in property <VaultRow> vault;
     callback unlock;
     callback open;
     callback lock;
     callback change-password;
+    callback replace-keys;
     callback show-folder;
+    callback check;
+    callback back-up;
     callback remove;
     border-radius: 8px;
     background: Theme.card;
     border-width: 1px;
     border-color: Theme.card-border;
-    height: 78px;
+    height: 94px;
     HorizontalLayout {
         padding: 12px;
         spacing: 12px;
@@ -218,6 +292,13 @@ component VaultCard inherits Rectangle {
                 font-size: 12px;
                 color: root.vault.unlocked ? Theme.success : Palette.foreground;
                 opacity: root.vault.unlocked ? 1 : 0.75;
+            }
+
+            Text {
+                text: root.vault.backup;
+                font-size: 11px;
+                opacity: 0.75;
+                overflow: elide;
             }
 
             Text {
@@ -274,6 +355,20 @@ component VaultCard inherits Rectangle {
                 padding: 6px;
                 spacing: 4px;
                 Button {
+                    text: "Back up vault…";
+                    clicked => {
+                        root.back-up();
+                    }
+                }
+
+                Button {
+                    text: "Check vault…";
+                    clicked => {
+                        root.check();
+                    }
+                }
+
+                Button {
                     text: "Show vault folder";
                     clicked => {
                         root.show-folder();
@@ -284,6 +379,13 @@ component VaultCard inherits Rectangle {
                     text: "Change password…";
                     clicked => {
                         root.change-password();
+                    }
+                }
+
+                Button {
+                    text: "Replace keys…";
+                    clicked => {
+                        root.replace-keys();
                     }
                 }
 
@@ -313,7 +415,10 @@ export component MainWindow inherits Window {
     callback open(int);
     callback lock(int);
     callback change-password(int);
+    callback replace-keys(int);
     callback show-folder(int);
+    callback check(int);
+    callback back-up(int);
     callback remove(int);
     callback create;
     callback add-existing;
@@ -395,8 +500,17 @@ export component MainWindow inherits Window {
                     change-password => {
                         root.change-password(index);
                     }
+                    replace-keys => {
+                        root.replace-keys(index);
+                    }
                     show-folder => {
                         root.show-folder(index);
+                    }
+                    check => {
+                        root.check(index);
+                    }
+                    back-up => {
+                        root.back-up(index);
                     }
                     remove => {
                         root.remove(index);
@@ -686,72 +800,33 @@ export component CreateDialog inherits Window {
                 spacing: 12px;
                 Title {
                     title: "Save your recovery key";
-                    subtitle: "If you forget your password, this key is the only way back into your vault. Nobody, including us, can recover it for you.";
-                }
-
-                Rectangle {
-                    border-radius: 6px;
-                    background: Theme.card;
-                    border-width: 1px;
-                    border-color: Theme.card-border;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 4px;
-                        Text {
-                            text: root.key-line-1;
-                            font-family: "Consolas";
-                            font-size: 15px;
-                            horizontal-alignment: center;
-                        }
-
-                        Text {
-                            text: root.key-line-2;
-                            font-family: "Consolas";
-                            font-size: 15px;
-                            horizontal-alignment: center;
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-                    RowButton {
-                        text: "Copy";
-                        clicked => {
-                            root.copy-key();
-                        }
-                    }
-
-                    RowButton {
-                        text: "Save to a file…";
-                        clicked => {
-                            root.save-key();
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-                        Text {
-                            text: root.key-note;
-                            font-size: 12px;
-                            color: Theme.success;
-                        }
-                    }
                 }
 
                 Note {
-                    text: "Keep it away from this computer: print it, or save it to a USB stick or a password manager.";
+                    height: 34px;
+                    text: "If you forget your password, this key is the only way back into your vault. Nobody, including us, can recover it for you.";
                 }
 
-                CheckBox {
-                    text: "I saved my recovery key somewhere safe";
-                    checked <=> root.saved;
+                RecoveryKeyPanel {
+                    line-1: root.key-line-1;
+                    line-2: root.key-line-2;
+                    note: root.key-note;
+                    saved <=> root.saved;
+                    copy => {
+                        root.copy-key();
+                    }
+                    save => {
+                        root.save-key();
+                    }
                 }
 
                 CheckBox {
                     text: "Unlock the vault now";
                     checked <=> root.unlock-now;
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
                 }
 
                 HorizontalLayout {
@@ -1291,5 +1366,371 @@ export component AboutDialog inherits Window {
                 }
             }
         }
+    }
+}
+
+// Checks a vault, or backs it up.
+export component CareDialog inherits Window {
+    title: root.backup ? "Back up vault" : "Check vault";
+    icon: @image-url("../assets/app.png");
+    width: 500px;
+    // Fixed, so that nothing moves while the contents change.
+    height: root.backup ? 480px : 370px;
+    in property <bool> backup;
+    in property <string> vault-name;
+    in-out property <string> password;
+    in-out property <string> location;
+    in property <bool> same-drive;
+    // 0: ready, 1: running, 2: finished
+    in property <int> state;
+    in property <float> progress;
+    in property <string> error;
+    in property <string> status;
+    in property <bool> status-is-error;
+    callback browse;
+    callback location-edited(string);
+    callback run(string, string);
+    callback stop;
+    callback dismiss;
+    forward-focus: keys;
+    public function focus-first() {
+        pw.focus();
+    }
+    keys := DialogKeys {
+        escape => {
+            if root.state != 1 {
+                root.dismiss();
+            }
+        }
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+            Title {
+                title: (root.backup ? "Back up “" : "Check “") + root.vault-name + "”";
+            }
+            Note {
+                // Room for two lines: the fixed window height leaves too little.
+                height: 32px;
+                text: root.backup ? "Makes an encrypted copy, or updates the one you have. Every file is checked first, so damage never replaces a good copy." : "Reads every file in the vault to make sure it is intact. This can take a while for a large vault.";
+            }
+
+            if root.backup: Label {
+                text: "Keep the backup in";
+            }
+            if root.backup: HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    text <=> root.location;
+                    placeholder-text: "Best on another drive, like a USB disk";
+                    enabled: root.state == 0;
+                    edited(text) => {
+                        root.location-edited(text);
+                    }
+                }
+
+                Button {
+                    text: "Browse…";
+                    enabled: root.state == 0;
+                    clicked => {
+                        root.browse();
+                    }
+                }
+            }
+            if root.backup: Note {
+                height: 34px;
+                opacity: root.same-drive ? 0.7 : 0;
+                text: "This is on the same drive as the vault. It helps against mistakes, but not if the drive fails or the PC is lost.";
+            }
+            Label {
+                text: "Vault password";
+            }
+
+            pw := LineEdit {
+                input-type: InputType.password;
+                text <=> root.password;
+                enabled: root.state == 0;
+                accepted(text) => {
+                    if root.state == 0 && text != "" {
+                        root.run(text, root.location);
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                if root.state != 1: ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        alignment: start;
+                        Text {
+                            text: root.state == 0 ? root.error : root.status;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                            color: root.state == 0 || root.status-is-error ? Theme.error : Palette.foreground;
+                        }
+                    }
+                }
+                if root.state == 1: VerticalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    ProgressIndicator {
+                        progress: root.progress;
+                    }
+
+                    Text {
+                        text: root.status;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.state == 0: Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.dismiss();
+                    }
+                }
+                if root.state == 0: Button {
+                    text: root.backup ? "Back up" : "Check";
+                    primary: true;
+                    enabled: root.password != "" && (!root.backup || root.location != "");
+                    clicked => {
+                        root.run(root.password, root.location);
+                    }
+                }
+                if root.state == 1: Button {
+                    text: "Stop";
+                    clicked => {
+                        root.stop();
+                    }
+                }
+                if root.state == 2: Button {
+                    text: "Close";
+                    primary: true;
+                    clicked => {
+                        root.dismiss();
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component KeysDialog inherits Window {
+    title: "Replace keys";
+    icon: @image-url("../assets/app.png");
+    width: 500px;
+    // Fixed, so that nothing moves while the contents change.
+    height: root.state == 2 ? 430px : root.everything ? 600px : 400px;
+    in property <string> vault-name;
+    in-out property <string> current;
+    in-out property <string> password;
+    in-out property <string> confirm;
+    // Encrypt everything anew, instead of only making a new recovery key.
+    in-out property <bool> everything;
+    // 0: ready, 1: running, 2: done, showing the new recovery key
+    in property <int> state;
+    in property <float> progress;
+    in property <string> error;
+    in property <string> status;
+    in property <string> key-line-1;
+    in property <string> key-line-2;
+    in property <string> key-note;
+    in-out property <bool> saved;
+    callback run(string, bool, string, string);
+    callback stop;
+    callback copy-key;
+    callback save-key;
+    callback finish;
+    callback dismiss;
+    forward-focus: keys;
+    public function focus-first() {
+        current-edit.focus();
+    }
+    function submit() {
+        if root.state == 0 && root.current != "" {
+            root.run(root.current, root.everything, root.password, root.confirm);
+        }
+    }
+    keys := DialogKeys {
+        escape => {
+            if root.state == 0 {
+                root.dismiss();
+            }
+        }
+        if root.state == 2: VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+            Title {
+                title: "Save your new recovery key";
+            }
+
+            Note {
+                height: 50px;
+                text: root.status;
+            }
+
+            RecoveryKeyPanel {
+                line-1: root.key-line-1;
+                line-2: root.key-line-2;
+                note: root.key-note;
+                saved <=> root.saved;
+                copy => {
+                    root.copy-key();
+                }
+                save => {
+                    root.save-key();
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                Button {
+                    text: "Finish";
+                    primary: true;
+                    enabled: root.saved;
+                    clicked => {
+                        root.finish();
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            visible: root.state != 2;
+            padding: 22px;
+            spacing: 10px;
+            Title {
+                title: "Replace the keys of “" + root.vault-name + "”";
+            }
+
+            Note {
+                height: 34px;
+                text: "You get a new recovery key, for example because you lost the old one. The old one stops working.";
+            }
+
+            Label {
+                text: "Current password";
+            }
+
+            current-edit := LineEdit {
+                input-type: InputType.password;
+                text <=> root.current;
+                enabled: root.state == 0;
+                accepted => {
+                    if root.everything {
+                        root.focus-new();
+                    } else {
+                        root.submit();
+                    }
+                }
+            }
+
+            CheckBox {
+                text: "Someone may know my password or recovery key";
+                checked <=> root.everything;
+                enabled: root.state == 0;
+            }
+
+            if root.everything: Note {
+                height: 50px;
+                text: "Everything is encrypted again with new keys, so the old ones are useless for this vault. This can take a while, and needs free space for a second copy of the vault. Until it is done the vault stays as it is, so nothing is lost if it stops.";
+            }
+            if root.everything: Label {
+                text: "New password";
+            }
+            new-edit := LineEdit {
+                visible: root.everything;
+                height: root.everything ? 32px : 0px;
+                input-type: InputType.password;
+                text <=> root.password;
+                enabled: root.state == 0 && root.everything;
+                accepted => {
+                    confirm-edit.focus();
+                }
+            }
+
+            if root.everything: Label {
+                text: "Confirm new password";
+            }
+            confirm-edit := LineEdit {
+                visible: root.everything;
+                height: root.everything ? 32px : 0px;
+                input-type: InputType.password;
+                text <=> root.confirm;
+                enabled: root.state == 0 && root.everything;
+                accepted => {
+                    root.submit();
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                if root.state == 0: ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        alignment: start;
+                        Text {
+                            text: root.error;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                            color: Theme.error;
+                        }
+                    }
+                }
+                if root.state == 1: VerticalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    ProgressIndicator {
+                        progress: root.progress;
+                    }
+
+                    Text {
+                        text: root.status;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.state == 0: Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.dismiss();
+                    }
+                }
+                if root.state == 0: Button {
+                    text: "Replace";
+                    primary: true;
+                    enabled: root.current != "" && (!root.everything || root.password != "");
+                    clicked => {
+                        root.submit();
+                    }
+                }
+                if root.state == 1: Button {
+                    text: "Stop";
+                    enabled: root.everything;
+                    clicked => {
+                        root.stop();
+                    }
+                }
+            }
+        }
+    }
+
+    function focus-new() {
+        new-edit.focus();
     }
 }

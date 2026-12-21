@@ -45,6 +45,15 @@ pub struct VaultEntry {
     /// The drive letter used last time, reused when free.
     #[serde(default)]
     pub drive: Option<String>,
+    /// The folder this vault was last backed up to.
+    #[serde(default)]
+    pub backup: Option<PathBuf>,
+    /// When that backup was completed, in seconds since 1970.
+    #[serde(default)]
+    pub backed_up: Option<u64>,
+    /// The vault's keys were replaced since then.
+    #[serde(default)]
+    pub backup_has_old_keys: bool,
 }
 
 /// Where settings live. `FILE_LOCKER_DATA_DIR` overrides it (tests, portable use).
@@ -142,6 +151,9 @@ mod tests {
                 path: "D:\\Vaults\\Work".into(),
                 name: "Work".into(),
                 drive: Some("V:".into()),
+                backup: Some("E:\\Work backup".into()),
+                backed_up: Some(1_800_000_000),
+                backup_has_old_keys: true,
             }],
             ..Settings::default()
         };

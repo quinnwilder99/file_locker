@@ -36,6 +36,10 @@ pub enum Error {
     #[error("cannot {0}")]
     NotAllowed(&'static str),
 
+    /// The vault is open elsewhere, or its keys are being replaced.
+    #[error("the vault is in use by another window or program; lock it there first")]
+    InUse,
+
     #[error("invalid name {0:?}")]
     InvalidName(String),
 

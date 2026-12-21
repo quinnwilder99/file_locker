@@ -280,6 +280,30 @@ fn applications_work_on_a_mounted_vault() {
         "wrecked file reports damage"
     );
 
+    // --- A folder that was made to contain itself neither hangs the drive nor
+    // takes the outer folder with it when it is deleted.
+    let outer = drive.join("loop");
+    fs::create_dir(&outer).unwrap();
+    fs::write(outer.join("keep.txt"), b"keep").unwrap();
+    let folder_id = |path: &Path| {
+        let before = files_under(&vault_dir);
+        fs::create_dir(path).unwrap();
+        let after = files_under(&vault_dir);
+        let new: Vec<_> = after.difference(&before).cloned().collect();
+        assert_eq!(new.len(), 1, "expected one new folder ID: {new:?}");
+        new[0].clone()
+    };
+    let middle = folder_id(&outer.join("middle"));
+    let inner = folder_id(&outer.join("middle").join("inner"));
+    fs::copy(&middle, &inner).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let inner = outer.join("middle").join("inner");
+    assert!(fs::read_dir(&inner).is_err() || names(&inner).is_empty());
+    assert!(!inner.join("inner").exists());
+    let _ = fs::remove_dir_all(outer.join("middle"));
+    assert_eq!(fs::read(outer.join("keep.txt")).unwrap(), b"keep");
+    assert!(names(&outer).contains("keep.txt"));
+
     mounted.unmount();
     assert!(!drive.exists());
 }

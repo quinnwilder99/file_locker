@@ -96,19 +96,16 @@ Click $move "Close"
 Step "tray menu: Lock all vaults"
 # Classic Win32 menu items are not exposed to UI Automation, and a menu opened
 # by a synthetic message gets no keyboard focus. Find the item through the
-# menu handle and click it with the mouse, as a person would.
+# menu handle and choose from it by message. The real mouse is left alone: if
+# someone moves it, a click would land elsewhere.
 if (-not ("TrayMenu" -as [type])) {
 Add-Type @"
 using System; using System.Text; using System.Runtime.InteropServices;
 public static class TrayMenu {
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr m);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetMenuStringW(IntPtr m, uint id, StringBuilder s, int n, uint flags);
-  [DllImport("user32.dll")] static extern bool GetMenuItemRect(IntPtr h, IntPtr m, uint i, out RECT r);
-  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   public static bool Click(IntPtr menuWindow, string text) {
     IntPtr menu = SendMessageW(menuWindow, 0x01E1, IntPtr.Zero, IntPtr.Zero); // MN_GETHMENU
     int n = GetMenuItemCount(menu);
@@ -116,18 +113,14 @@ public static class TrayMenu {
       var sb = new StringBuilder(256);
       GetMenuStringW(menu, i, sb, 256, 0x400); // MF_BYPOSITION
       if (sb.ToString() != text) continue;
-      RECT r; if (!GetMenuItemRect(menuWindow, menu, i, out r)) return false;
-      SetCursorPos((r.L + r.R) / 2, (r.T + r.B) / 2);
-      System.Threading.Thread.Sleep(150);
-      mouse_event(0x2, 0, 0, 0, UIntPtr.Zero); mouse_event(0x4, 0, 0, 0, UIntPtr.Zero);
-      return true;
+      PostMessageW(menuWindow, 0x01E5, (IntPtr)i, IntPtr.Zero); // MN_SELECTITEM
+      return PostMessageW(menuWindow, 0x100, (IntPtr)13, IntPtr.Zero); // Enter
     }
     return false;
   }
 }
 "@
 }
-[TrayMenu]::SetProcessDPIAware() | Out-Null
 function Click-Tray([string]$item) {
   Send-ShellMessage (0x8000 + 1) 0 0x007B   # WM_TRAY with WM_CONTEXTMENU
   $script:menu = $null
@@ -160,12 +153,108 @@ Click $create "Finish"
 Wait-Until { (Texts $main) -match '^Unlocked as drive' } "second vault unlocked"
 
 Step "vault menu"
+Set-Content "$(Drive $main)\important.txt" "back me up" -Encoding ascii
 Start-Sleep -Milliseconds 500
 $more = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "•••")
-$p = $main.FindFirst($TS::Descendants, $more).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-$p.Invoke()
+# The second vault: the one that is unlocked.
+function Open-Menu { $main.FindAll($TS::Descendants, $more)[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Find-Named $main "Show vault folder" | Out-Null }
+Open-Menu
 Find-Named $main "Show vault folder" | Out-Null
 & $shot -ProcessId $script:AppPid -Title "File Locker" -Out (Join-Path $S "12-menu.png") | Out-Null
+
+Step "check a vault that is unlocked: it is locked first"
+Click $main "Check vault…"
+$askName = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "Lock the vault first")
+Wait-Until { $script:box = $main.FindFirst($TS::Children, $askName); $null -ne $script:box } "question to lock"
+[Native]::PostMessageW([IntPtr]$script:box.Current.NativeWindowHandle, 0x111, [IntPtr]6, [IntPtr]::Zero) | Out-Null  # IDYES
+$care = Get-Win "Check vault"
+Set-Text (Get-Edits $care)[0] $PW
+Send-Key $care "Enter"
+Wait-Until { (Texts $care) -match 'Checked 1 file:' } "check finished" 60000
+& $shot -ProcessId $script:AppPid -Title "Check vault" -Out (Join-Path $S "13-check.png") | Out-Null
+Send-Key $care "Escape"
+
+Step "back up"
+$dest = "$S\backups\Second Vault backup"
+Remove-Item -Recurse -Force "$S\backups" -ErrorAction SilentlyContinue
+Open-Menu
+Click $main "Back up vault…"
+$care = Get-Win "Back up vault"
+& $shot -ProcessId $script:AppPid -Title "Back up vault" -Out (Join-Path $S "14-backup.png") | Out-Null
+$e = Get-Edits $care
+Set-Text $e[0] $dest
+Set-Text $e[1] $PW
+Click $care "Back up"
+Wait-Until { (Texts $care) -match '1 file copied' } "backup finished" 60000
+& $shot -ProcessId $script:AppPid -Title "Back up vault" -Out (Join-Path $S "15-backup-done.png") | Out-Null
+if (-not (Test-Path "$dest\vault.json")) { throw "no backup at $dest" }
+Click $care "Close"
+Wait-Until { (Texts $main) -contains "Backed up in the last 24 hours" } "backup age shown"
+& $shot -ProcessId $script:AppPid -Title "File Locker" -Out (Join-Path $S "16-main-backup.png") | Out-Null
+
+Step "new recovery key"
+function Toggle($root, $name) { (Find-Named $root $name).GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle() }
+function Shown-Key($root) { (@((Texts $root) -match '^([0-9A-Z]{4}-){6}[0-9A-Z]{4}$') -join "-") }
+Open-Menu
+Click $main "Replace keys…"
+$keys = Get-Win "Replace keys"
+Set-Text (Get-Edits $keys)[0] "wrong password"
+Send-Key $keys "Enter"
+Wait-Until { (Texts $keys) -match 'password is not correct' } "wrong password refused"
+Set-Text (Get-Edits $keys)[0] $PW
+& $shot -ProcessId $script:AppPid -Title "Replace keys" -Out (Join-Path $S "17-keys.png") | Out-Null
+Send-Key $keys "Enter"
+Wait-Until { (Texts $keys) -contains "Save your new recovery key" } "new recovery key shown"
+$first = Shown-Key $keys
+if ($first.Length -ne 69) { throw "no recovery key shown: '$first'" }
+& $shot -ProcessId $script:AppPid -Title "Replace keys" -Out (Join-Path $S "18-keys-recovery.png") | Out-Null
+
+Step "Exit is refused until the new recovery key is saved"
+Click-Tray "Exit"
+$boxName = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "File Locker is not done yet")
+Wait-Until { $script:box = $keys.FindFirst($TS::Children, $boxName); $null -ne $script:box } "exit warning"
+[Native]::PostMessageW([IntPtr]$script:box.Current.NativeWindowHandle, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
+Start-Sleep -Milliseconds 500
+if ($proc.HasExited) { throw "File Locker exited and the recovery key is lost" }
+Toggle $keys "I saved my recovery key somewhere safe"
+Click $keys "Finish"
+
+Step "replace all keys"
+$NEWPW = "NewHorse4242"
+$before = Get-ChildItem "$vaults\Second Vault\d" -Recurse -File | ForEach-Object { $_.Name }
+Open-Menu
+Click $main "Replace keys…"
+$keys = Get-Win "Replace keys"
+Toggle $keys "Someone may know my password or recovery key"
+Wait-Until { (Texts $keys) -contains "Confirm new password" } "new password fields"
+$e = Get-Edits $keys
+Set-Text $e[0] $PW
+Set-Text $e[1] $NEWPW
+Set-Text $e[2] $NEWPW
+& $shot -ProcessId $script:AppPid -Title "Replace keys" -Out (Join-Path $S "19-keys-all.png") | Out-Null
+Click $keys "Replace"
+Wait-Until { (Texts $keys) -contains "Save your new recovery key" } "keys replaced" 60000
+$second = Shown-Key $keys
+if ($second.Length -ne 69 -or $second -eq $first) { throw "no new recovery key: '$second'" }
+& $shot -ProcessId $script:AppPid -Title "Replace keys" -Out (Join-Path $S "20-keys-done.png") | Out-Null
+Toggle $keys "I saved my recovery key somewhere safe"
+Click $keys "Finish"
+Wait-Until { (Texts $main) -match 'backup still has the old keys' } "outdated backup mentioned"
+& $shot -ProcessId $script:AppPid -Title "File Locker" -Out (Join-Path $S "21-main-old-backup.png") | Out-Null
+$after = Get-ChildItem "$vaults\Second Vault\d" -Recurse -File | ForEach-Object { $_.Name }
+if ($after.Count -ne $before.Count -or ($after | Where-Object { $before -contains $_ })) { throw "old files are left" }
+
+Step "the vault opens with the new password only, and its file is there"
+$unlock = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "Unlock")
+$main.FindAll($TS::Descendants, $unlock)[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+$u = Get-Win "Unlock vault"
+Set-Text (Get-Edits $u)[0] $PW
+Click $u "Unlock"
+Wait-Until { (Texts $u) -match 'password is not correct' } "old password refused"
+Set-Text (Get-Edits $u)[0] $NEWPW
+Click $u "Unlock"
+Wait-Until { (Texts $main) -match '^Unlocked as drive' } "unlocked with the new password"
+if ((Get-Content "$(Drive $main)\important.txt") -ne "back me up") { throw "the file changed" }
 
 Step "Exit locks everything and ends the process"
 Click-Tray "Exit"

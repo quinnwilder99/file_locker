@@ -8,9 +8,16 @@
 //!     <hash>.flks/name.flk         an entry whose encrypted name is too long:
 //!     <hash>.flks/contents.flk       name.flk holds the full name, plus either
 //!     <hash>.flks/dir.id             the file contents or the folder ID
+//! <vault>/journal/<id>.flj         undo data while a file is being changed
+//! <vault>/rekey.json               only once keys were replaced (see `rekey`)
 //! ```
 
-use std::collections::HashMap;
+pub(crate) mod care;
+#[cfg(test)]
+mod hostile_tests;
+pub(crate) mod rekey;
+
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
@@ -19,7 +26,11 @@ use std::time::SystemTime;
 
 use crate::config::{slot_aad, KeySlot, SlotKind, VaultConfig};
 use crate::content::VaultFile;
-use crate::fs_util::{exists, is_empty_dir, write_atomic, write_atomic_with};
+use crate::fs_util::{
+    exists, is_empty_dir, link_error, read_part, refuse_links, write_atomic, write_atomic_with,
+};
+use crate::in_use::{Marker, Use};
+use crate::journal::{JOURNAL_DIR, JOURNAL_SUFFIX};
 use crate::keys::{self, KdfParams, MasterKey, RecoveryKey, VaultKeys, SALT_LEN};
 use crate::names::{self, StoredName, ENTRY_SUFFIX, SHORTENED_SUFFIX};
 use crate::{content, hex, random_fill, Error, Result};
@@ -77,8 +88,12 @@ pub struct Vault {
     config: VaultConfig,
     master: MasterKey,
     keys: VaultKeys,
+    /// Whether `config.kdf` is known to be what this vault was given.
+    kdf_is_genuine: bool,
     /// Per folder ID: case-folded name → stored name, for [`Vault::find`].
     name_index: Mutex<HashMap<String, FolderIndex>>,
+    /// Tells other processes that this vault is open.
+    in_use: Marker,
 }
 
 /// A folder's names, valid while its storage folder's modification time is
@@ -93,6 +108,15 @@ struct FolderIndex {
 struct DirRef {
     id: String,
     storage: PathBuf,
+    /// IDs of the folders that led here, to notice a folder inside itself.
+    /// Folder IDs are not authenticated, so someone could arrange that.
+    above: Vec<String>,
+}
+
+impl DirRef {
+    fn is_or_is_inside(&self, id: &str) -> bool {
+        self.id == id || self.above.iter().any(|a| a == id)
+    }
 }
 
 /// Where one entry lives in its parent's storage folder.
@@ -121,6 +145,9 @@ impl Node {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        if meta.is_symlink() {
+            return Err(link_error(&self.path));
+        }
         Ok(if !meta.is_dir() {
             self.long_name.is_none().then_some(EntryKind::File)
         } else if exists(&self.dir_id())? {
@@ -179,38 +206,41 @@ impl Vault {
 
     pub fn unlock(root: &Path, password: &[u8]) -> Result<Vault> {
         let config = VaultConfig::load(root)?;
-        let slot = config.slot(SlotKind::Password)?;
-        let kek = keys::password_kek(password, &slot.salt, &config.kdf)?;
-        let master = keys::unwrap_master(
-            &kek,
-            &slot.nonce,
-            &slot.wrapped_key,
-            &slot_aad(SlotKind::Password, &config.kdf),
-        )
-        .ok_or(Error::WrongPassword)?;
-        Ok(Self::open(root, config, master))
+        let master = config.open_with_password(password)?;
+        Self::open_existing(root, config, master)
     }
 
     pub fn unlock_with_recovery_key(root: &Path, recovery: &RecoveryKey) -> Result<Vault> {
         let config = VaultConfig::load(root)?;
-        let slot = config.slot(SlotKind::Recovery)?;
-        let kek = keys::recovery_kek(recovery, &slot.salt);
-        let master = keys::unwrap_master(
-            &kek,
-            &slot.nonce,
-            &slot.wrapped_key,
-            &slot_aad(SlotKind::Recovery, &config.kdf),
-        )
-        .ok_or(Error::WrongRecoveryKey)?;
-        Ok(Self::open(root, config, master))
+        let master = config.open_with_recovery_key(recovery)?;
+        let mut vault = Self::open_existing(root, config, master)?;
+        vault.kdf_is_genuine = false;
+        Ok(vault)
     }
 
     /// Replaces the password. Only the password slot is rewritten; contents and
     /// the recovery key are unchanged.
     pub fn change_password(&mut self, new_password: &[u8]) -> Result<()> {
-        let slot = password_slot(&self.master, new_password, &self.config.kdf)?;
-        self.config.replace_slot(slot);
-        self.config.save(&self.root)
+        let mut config = self.config.clone();
+        config.kdf = self.kdf_for_new_password();
+        config.replace_slot(password_slot(&self.master, new_password, &config.kdf)?);
+        config.save(&self.root)?;
+        self.config = config;
+        self.kdf_is_genuine = true;
+        Ok(())
+    }
+
+    /// Unlocking with the password proves that the settings that make it slow
+    /// to guess are genuine; the recovery key does not. Someone may have made
+    /// them weak so that the user resets the password, to then guess it.
+    fn kdf_for_new_password(&self) -> KdfParams {
+        let (kdf, least) = (self.config.kdf, KdfParams::DEFAULT);
+        let strong = kdf.memory_kib >= least.memory_kib && kdf.iterations >= least.iterations;
+        if self.kdf_is_genuine || strong && kdf.validate().is_ok() {
+            kdf
+        } else {
+            least
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -254,7 +284,7 @@ impl Vault {
         if let Err(e) = self.import_entry(source, &parent, &temp_name, &mut stats) {
             let temp = self.node(&parent, &temp_name)?;
             if let Ok(Some(kind)) = temp.kind() {
-                let _ = self.remove_node(&temp, kind, &mut Stats::default());
+                let _ = self.remove_node(&parent, &temp, kind, &mut Stats::default());
             }
             self.forget_index(&parent.id);
             return Err(e);
@@ -263,7 +293,9 @@ impl Vault {
         let new_kind = temp
             .kind()?
             .ok_or_else(|| Error::Corrupt(format!("{temp_name} vanished while importing")))?;
-        self.remove_node(&existing, old_kind, &mut Stats::default())?;
+        if (old_kind, new_kind) != (EntryKind::File, EntryKind::File) {
+            self.remove_node(&parent, &existing, old_kind, &mut Stats::default())?;
+        }
         self.move_node(&temp, new_kind, &existing)?;
         self.forget_index(&parent.id);
         Ok(stats)
@@ -279,7 +311,7 @@ impl Vault {
         let node = self.node(&parent, name)?;
         let kind = node.kind()?.ok_or_else(|| Error::NotFound(path.into()))?;
         let mut stats = Stats::default();
-        self.remove_node(&node, kind, &mut stats)?;
+        self.remove_node(&parent, &node, kind, &mut stats)?;
         self.index_changed(&parent, None, Some(name));
         Ok(stats)
     }
@@ -292,7 +324,7 @@ impl Vault {
 
     /// Like [`rename`](Self::rename); with `replace`, an existing *file* at
     /// `to` is replaced (as Windows' rename-and-replace does). Folders are never
-    /// replaced.
+    /// replaced. A file replaces a file in one step, so `to` always exists.
     pub fn rename_with(&self, from: &str, to: &str, replace: bool) -> Result<()> {
         let from_parts = split_path(from)?;
         let to_parts = split_path(to)?;
@@ -310,20 +342,22 @@ impl Vault {
         {
             return Err(Error::NotAllowed("move a folder into itself"));
         }
+        names::validate_new_name(to_name)?;
         let dst_parent = self.resolve_dir(to_parents, to)?;
         let dst = self.node(&dst_parent, to_name)?;
         match dst.kind()? {
             None => {}
             Some(_) if from_parts == to_parts => return Ok(()),
+            Some(EntryKind::File) if replace && kind == EntryKind::File => {}
             Some(EntryKind::File) if replace => {
-                self.remove_node(&dst, EntryKind::File, &mut Stats::default())?
+                self.remove_node(&dst_parent, &dst, EntryKind::File, &mut Stats::default())?
             }
             Some(EntryKind::Dir) if replace => {
                 return Err(Error::NotAllowed("replace a folder"));
             }
             Some(_) => return Err(Error::AlreadyExists(to.into())),
         }
-        fs::create_dir_all(&dst_parent.storage)?;
+        self.make_storage(&dst_parent)?;
         self.move_node(&src, kind, &dst)?;
         self.index_changed(&src_parent, None, Some(from_name));
         self.index_changed(&dst_parent, Some(to_name), None);
@@ -372,7 +406,7 @@ impl Vault {
                 if kind != EntryKind::Dir {
                     return Ok(None);
                 }
-                dir = self.open_dir(&node)?;
+                dir = self.open_dir(&dir, &node)?;
             }
         }
         Ok(Some(if found.is_empty() { "/".into() } else { found }))
@@ -381,13 +415,18 @@ impl Vault {
     /// Creates an empty file and returns it open. Fails if the name exists.
     pub fn create_file(&self, path: &str) -> Result<VaultFile> {
         let (parent, name) = self.parent_and_name(path)?;
+        names::validate_new_name(name)?;
         let node = self.node(&parent, name)?;
         if node.kind()?.is_some() {
             return Err(Error::AlreadyExists(path.into()));
         }
-        fs::create_dir_all(&parent.storage)?;
+        self.make_storage(&parent)?;
         node.prepare()?;
-        let file = VaultFile::create(&self.keys.content, &node.contents())?;
+        let file = VaultFile::create(
+            &self.keys.content,
+            &node.contents(),
+            &self.root.join(JOURNAL_DIR),
+        )?;
         self.index_changed(&parent, Some(name), None);
         Ok(file)
     }
@@ -403,7 +442,11 @@ impl Vault {
         let (parent, name) = self.parent_and_name(path)?;
         let node = self.node(&parent, name)?;
         match node.kind()? {
-            Some(EntryKind::File) => VaultFile::open(&self.keys.content, &node.contents()),
+            Some(EntryKind::File) => VaultFile::open(
+                &self.keys.content,
+                &node.contents(),
+                &self.root.join(JOURNAL_DIR),
+            ),
             Some(EntryKind::Dir) => Err(Error::IsADirectory(path.into())),
             None => Err(Error::NotFound(path.into())),
         }
@@ -459,11 +502,13 @@ impl Vault {
         match components.split_last() {
             None => self.export_dir(&self.root_dir(), dest, &mut stats)?,
             Some((name, parents)) => {
-                let node = self.node(&self.resolve_dir(parents, path)?, name)?;
+                names::validate_export_name(name)?;
+                let parent = self.resolve_dir(parents, path)?;
+                let node = self.node(&parent, name)?;
                 match node.kind()? {
                     None => return Err(Error::NotFound(path.into())),
                     Some(EntryKind::Dir) => {
-                        self.export_dir(&self.open_dir(&node)?, dest, &mut stats)?
+                        self.export_dir(&self.open_dir(&parent, &node)?, dest, &mut stats)?
                     }
                     Some(EntryKind::File) => {
                         self.export_file(&node, &dest.join(name), &mut stats)?
@@ -481,7 +526,53 @@ impl Vault {
             config,
             master,
             keys,
+            kdf_is_genuine: true,
             name_index: Mutex::new(HashMap::new()),
+            in_use: Marker::create(root, Use::Open).0,
+        }
+    }
+
+    /// [`open`](Self::open), then finishes what was interrupted last time.
+    fn open_existing(root: &Path, config: VaultConfig, master: MasterKey) -> Result<Self> {
+        let vault = Self::open(root, config, master);
+        // `config` may be about to become outdated.
+        if Marker::exists(root, Use::ReplacingKeys) {
+            return Err(Error::InUse);
+        }
+        refuse_links(root, &vault.root_dir().storage)?;
+        refuse_links(root, &root.join(JOURNAL_DIR))?;
+        vault.repair_interrupted();
+        vault.finish_replacement();
+        Ok(vault)
+    }
+
+    /// Repairs files whose last change was interrupted by a crash, a power cut
+    /// or an unplugged drive (see the `journal` module). A file that cannot be
+    /// repaired now is tried again when it is opened.
+    fn repair_interrupted(&self) {
+        let dir = self.root.join(JOURNAL_DIR);
+        let Ok(items) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut pending: HashSet<String> = items
+            .flatten()
+            .filter_map(|item| {
+                let name = item.file_name();
+                Some(name.to_str()?.strip_suffix(JOURNAL_SUFFIX)?.to_string())
+            })
+            .collect();
+        let mut folders = vec![self.root.join("d")];
+        while !pending.is_empty() {
+            let Some(folder) = folders.pop() else { break };
+            for item in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let path = item.path();
+                if item.file_type().is_ok_and(|t| t.is_dir()) {
+                    folders.push(path);
+                } else if VaultFile::header_nonce(&path).is_ok_and(|n| pending.remove(&hex(&n))) {
+                    // Opening a file repairs it.
+                    let _ = VaultFile::open(&self.keys.content, &path, &dir);
+                }
+            }
         }
     }
 
@@ -489,7 +580,11 @@ impl Vault {
         let storage = self
             .root
             .join(names::dir_storage_path(&self.keys.dir_hash, &id));
-        DirRef { id, storage }
+        DirRef {
+            id,
+            storage,
+            above: Vec::new(),
+        }
     }
 
     fn root_dir(&self) -> DirRef {
@@ -511,8 +606,30 @@ impl Vault {
         )
     }
 
-    fn open_dir(&self, node: &Node) -> Result<DirRef> {
-        let id = fs::read_to_string(node.dir_id())?;
+    /// Opens the folder that `node`, an entry in `parent`, stands for.
+    fn open_dir(&self, parent: &DirRef, node: &Node) -> Result<DirRef> {
+        let id = self.dir_id(node)?;
+        if parent.is_or_is_inside(&id) {
+            return Err(Error::Corrupt(format!(
+                "a folder contains itself: {}",
+                node.path.display()
+            )));
+        }
+        let mut dir = self.dir_ref(id);
+        dir.above.clone_from(&parent.above);
+        dir.above.push(parent.id.clone());
+        refuse_links(&self.root, &dir.storage)?;
+        Ok(dir)
+    }
+
+    /// Creates `dir`'s storage folder if it is missing.
+    fn make_storage(&self, dir: &DirRef) -> Result<()> {
+        refuse_links(&self.root, &dir.storage)?;
+        Ok(fs::create_dir_all(&dir.storage)?)
+    }
+
+    fn dir_id(&self, node: &Node) -> Result<String> {
+        let id = read_part(&node.dir_id())?.unwrap_or_default();
         if id.len() != 32
             || !id
                 .bytes()
@@ -523,7 +640,7 @@ impl Vault {
                 node.path.display()
             )));
         }
-        Ok(self.dir_ref(id))
+        Ok(id)
     }
 
     fn resolve_dir(&self, components: &[&str], path: &str) -> Result<DirRef> {
@@ -531,7 +648,7 @@ impl Vault {
         for name in components {
             let node = self.node(&dir, name)?;
             dir = match node.kind()? {
-                Some(EntryKind::Dir) => self.open_dir(&node)?,
+                Some(EntryKind::Dir) => self.open_dir(&dir, &node)?,
                 Some(EntryKind::File) => return Err(Error::NotADirectory(path.into())),
                 None => return Err(Error::NotFound(path.into())),
             };
@@ -548,45 +665,47 @@ impl Vault {
             Err(e) => return Err(e.into()),
         };
         for item in items {
-            let item = item?;
-            let file_name = item.file_name();
-            // Anything else is a temporary file from an interrupted write.
-            let Some(stored) = file_name.to_str() else {
-                continue;
-            };
-            let node = if stored.ends_with(ENTRY_SUFFIX) {
-                Node {
-                    path: item.path(),
-                    long_name: None,
-                }
-            } else if stored.ends_with(SHORTENED_SUFFIX) {
-                let full = match fs::read_to_string(item.path().join(LONG_NAME_FILE)) {
-                    Ok(full) => full,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                if names::shorten(&full) != stored {
-                    return Err(Error::Integrity(format!(
-                        "long name does not match its entry {stored}"
-                    )));
-                }
-                Node {
-                    path: item.path(),
-                    long_name: Some(full),
-                }
-            } else {
-                continue;
-            };
-            let Some(kind) = node.kind()? else { continue };
-            let name = names::decrypt_name(
-                &self.keys.names,
-                &dir.id,
-                node.long_name.as_deref().unwrap_or(stored),
-            )?;
-            entries.push((self.entry(name, kind, &node)?, node));
+            entries.extend(self.parse_item(dir, &item?)?);
         }
         entries.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         Ok(entries)
+    }
+
+    /// The entry that an item in `dir`'s storage folder stands for. `None` for
+    /// anything left behind by an interrupted write.
+    fn parse_item(&self, dir: &DirRef, item: &fs::DirEntry) -> Result<Option<(Entry, Node)>> {
+        let file_name = item.file_name();
+        let Some(stored) = file_name.to_str() else {
+            return Ok(None);
+        };
+        let long_name = if stored.ends_with(ENTRY_SUFFIX) {
+            None
+        } else if stored.ends_with(SHORTENED_SUFFIX) {
+            let Some(full) = read_part(&item.path().join(LONG_NAME_FILE))? else {
+                return Ok(None);
+            };
+            if names::shorten(&full) != stored {
+                return Err(Error::Integrity(format!(
+                    "long name does not match its entry {stored}"
+                )));
+            }
+            Some(full)
+        } else {
+            return Ok(None);
+        };
+        let node = Node {
+            path: item.path(),
+            long_name,
+        };
+        let Some(kind) = node.kind()? else {
+            return Ok(None);
+        };
+        let name = names::decrypt_name(
+            &self.keys.names,
+            &dir.id,
+            node.long_name.as_deref().unwrap_or(stored),
+        )?;
+        Ok(Some((self.entry(name, kind, &node)?, node)))
     }
 
     /// Case-folded name → stored name for every entry in `dir`.
@@ -671,10 +790,9 @@ impl Vault {
             let full = if stored.ends_with(ENTRY_SUFFIX) {
                 stored.to_string()
             } else if stored.ends_with(SHORTENED_SUFFIX) {
-                match fs::read_to_string(item.path().join(LONG_NAME_FILE)) {
-                    Ok(full) => full,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
+                match read_part(&item.path().join(LONG_NAME_FILE))? {
+                    Some(full) => full,
+                    None => continue,
                 }
             } else {
                 continue;
@@ -707,17 +825,18 @@ impl Vault {
     }
 
     fn make_dir(&self, parent: &DirRef, name: &str) -> Result<DirRef> {
+        names::validate_new_name(name)?;
         let node = self.node(parent, name)?;
         if node.kind()?.is_some() {
             return Err(Error::AlreadyExists(name.into()));
         }
-        fs::create_dir_all(&parent.storage)?;
+        self.make_storage(parent)?;
         let mut raw_id = [0u8; 16];
         random_fill(&mut raw_id)?;
         let child = self.dir_ref(hex(&raw_id));
         // Storage first: a crash before dir.id is written leaves only an
         // unreferenced folder and an incomplete entry, both ignored.
-        fs::create_dir_all(&child.storage)?;
+        self.make_storage(&child)?;
         if node.long_name.is_some() {
             node.prepare()?;
         } else {
@@ -753,7 +872,7 @@ impl Vault {
             if node.kind()?.is_some() {
                 return Err(Error::AlreadyExists(name.into()));
             }
-            fs::create_dir_all(&parent.storage)?;
+            self.make_storage(parent)?;
             node.prepare()?;
             let input = BufReader::new(File::open(source)?);
             stats.bytes += write_atomic_with(&node.contents(), |w| {
@@ -769,15 +888,24 @@ impl Vault {
 
     /// Deletes children first, so an interrupted delete leaves a smaller but
     /// consistent tree rather than unreachable storage.
-    fn remove_node(&self, node: &Node, kind: EntryKind, stats: &mut Stats) -> Result<()> {
+    fn remove_node(
+        &self,
+        parent: &DirRef,
+        node: &Node,
+        kind: EntryKind,
+        stats: &mut Stats,
+    ) -> Result<()> {
         match kind {
             EntryKind::Dir => {
-                let dir = self.open_dir(node)?;
-                for (entry, child) in self.read_dir(&dir)? {
-                    self.remove_node(&child, entry.kind, stats)?;
+                // An entry that leads back to a folder it is in goes alone.
+                if !parent.is_or_is_inside(&self.dir_id(node)?) {
+                    let dir = self.open_dir(parent, node)?;
+                    for (entry, child) in self.read_dir(&dir)? {
+                        self.remove_node(&dir, &child, entry.kind, stats)?;
+                    }
+                    remove_storage(&dir.storage)?;
+                    self.forget_index(&dir.id);
                 }
-                remove_storage(&dir.storage)?;
-                self.forget_index(&dir.id);
                 stats.dirs += 1;
                 fs::remove_dir_all(&node.path)?;
             }
@@ -792,7 +920,7 @@ impl Vault {
         Ok(())
     }
 
-    /// Moves `src` to the empty location `dst`. Only the file contents or the
+    /// Moves `src` to `dst`, which must be empty, or a file if `src` is one. Only the file contents or the
     /// folder's `dir.id` move; a folder's children stay in its storage folder.
     fn move_node(&self, src: &Node, kind: EntryKind, dst: &Node) -> Result<()> {
         match kind {
@@ -819,12 +947,17 @@ impl Vault {
 
     fn export_dir(&self, dir: &DirRef, dest: &Path, stats: &mut Stats) -> Result<()> {
         for (entry, node) in self.read_dir(dir)? {
+            names::validate_export_name(&entry.name)?;
             let target = dest.join(&entry.name);
+            // Two names may differ only by letter case.
+            if exists(&target)? {
+                return Err(Error::AlreadyExists(target.display().to_string()));
+            }
             match entry.kind {
                 EntryKind::Dir => {
                     fs::create_dir(&target)?;
                     stats.dirs += 1;
-                    self.export_dir(&self.open_dir(&node)?, &target, stats)?;
+                    self.export_dir(&self.open_dir(dir, &node)?, &target, stats)?;
                 }
                 EntryKind::File => self.export_file(&node, &target, stats)?,
             }
@@ -903,6 +1036,9 @@ fn source_name(source: &Path) -> Result<&str> {
 
 /// Removes a folder's storage, then its `d/XX` parent if that is now empty.
 fn remove_storage(storage: &Path) -> Result<()> {
+    if let Some(root) = storage.ancestors().nth(3) {
+        refuse_links(root, storage)?;
+    }
     match fs::remove_dir_all(storage) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

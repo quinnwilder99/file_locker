@@ -6,10 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flk_mount::{MountError, MountedVault};
-use vault_core::{Error, KdfParams, RecoveryKey, Vault};
+use vault_core::{
+    BackupReport, CheckReport, Error, KdfParams, KeysReplaced, OnProgress, RecoveryKey, Vault,
+};
 
 use crate::settings::{Settings, VaultEntry};
 
@@ -17,6 +19,8 @@ use crate::settings::{Settings, VaultEntry};
 pub const MARKER_FILE: &str = "Unlock vault.flkvault";
 pub const MARKER_EXTENSION: &str = "flkvault";
 pub const MIN_PASSWORD_CHARS: usize = 8;
+/// After this many days without a new backup, File Locker mentions it.
+const BACKUP_DUE_DAYS: u64 = 30;
 /// How long unlocking should take on the machine that creates the vault.
 const KDF_TARGET: Duration = Duration::from_secs(1);
 
@@ -27,6 +31,8 @@ pub struct VaultView {
     pub unlocked: bool,
     pub drive: String,
     pub busy: bool,
+    /// Like "Backed up 3 days ago".
+    pub backup: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -120,6 +126,11 @@ impl App {
                     unlocked: drive.is_some(),
                     drive: drive.unwrap_or_default(),
                     busy: busy.contains(&k),
+                    backup: if e.backup_has_old_keys {
+                        "The backup still has the old keys. Back up again".into()
+                    } else {
+                        backup_age(e.backed_up, now())
+                    },
                     path: e.path,
                 }
             })
@@ -166,6 +177,9 @@ impl App {
                 .unwrap_or_else(|| root.display().to_string()),
             path: root,
             drive: None,
+            backup: None,
+            backed_up: None,
+            backup_has_old_keys: false,
         };
         self.update_settings(|s| s.vaults.push(entry.clone()))?;
         self.changed();
@@ -461,11 +475,168 @@ impl App {
         Ok((root, vault, recovery))
     }
 
+    /// Unlocks the vault without mounting it, and runs `work` on it while
+    /// nothing else can.
+    fn with_locked_vault<R>(
+        &self,
+        path: &Path,
+        password: &[u8],
+        work: impl FnOnce(&mut Vault) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.while_busy(path, || {
+            if self.drive(path).is_some() {
+                return Err("Lock the vault first.".into());
+            }
+            work(&mut Vault::unlock(path, password).map_err(|e| friendly(&e))?)
+        })
+        .unwrap_or_else(|| {
+            Err("File Locker is still working on this vault. Try again in a moment.".into())
+        })
+    }
+
+    /// Reads everything in a locked vault and reports any damage.
+    pub fn check_vault(
+        &self,
+        path: &Path,
+        password: &[u8],
+        on_progress: OnProgress,
+    ) -> Result<CheckReport, String> {
+        let report = self.with_locked_vault(path, password, |vault| {
+            vault.check_contents(on_progress).map_err(|e| friendly(&e))
+        })?;
+        log::info!(
+            "checked {}: {} files, {} problems",
+            path.display(),
+            report.files,
+            report.problems.len()
+        );
+        Ok(report)
+    }
+
+    /// Where a backup goes if the user picks the folder `picked`: into a folder
+    /// of its own there, unless `picked` is already a backup.
+    pub fn backup_folder(path: &Path, picked: &Path) -> PathBuf {
+        if picked.join("backup.json").exists() {
+            return picked.to_path_buf();
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        picked.join(format!("{name} backup"))
+    }
+
+    /// Copies a locked vault to the folder `dest` and verifies the copy.
+    pub fn back_up(
+        &self,
+        path: &Path,
+        password: &[u8],
+        dest: &Path,
+        on_progress: OnProgress,
+    ) -> Result<BackupReport, String> {
+        let report = self.with_locked_vault(path, password, |vault| {
+            vault.back_up(dest, on_progress).map_err(|e| match e {
+                Error::AlreadyExists(folder) => format!(
+                    "“{folder}” already exists and is not a backup made by File Locker. Choose another place."
+                ),
+                Error::NotAllowed(what) => format!("File Locker cannot {what}. Choose another place."),
+                Error::Io(e) => format!("The backup did not finish: {e}. Run it again to complete it."),
+                other => friendly(&other),
+            })
+        })?;
+        log::info!(
+            "backed up {} to {}: {report:?}",
+            path.display(),
+            dest.display()
+        );
+        if !report.check.cancelled && !report.kept_old_keys {
+            write_marker(dest);
+            let k = key(path);
+            self.update_settings(|s| {
+                if let Some(e) = s.vaults.iter_mut().find(|e| key(&e.path) == k) {
+                    e.backup = Some(dest.to_path_buf());
+                    e.backed_up = Some(now());
+                    e.backup_has_old_keys = false;
+                }
+            })?;
+            self.changed();
+        }
+        Ok(report)
+    }
+
+    /// Makes a new recovery key for a locked vault. The old one stops working.
+    pub fn replace_recovery_key(
+        &self,
+        path: &Path,
+        password: &[u8],
+    ) -> Result<RecoveryKey, String> {
+        let key = self.with_locked_vault(path, password, |vault| {
+            vault.replace_recovery_key().map_err(|e| friendly(&e))
+        })?;
+        log::info!("replaced the recovery key of {}", path.display());
+        Ok(key)
+    }
+
+    /// Encrypts a locked vault anew, with new keys and a new password.
+    pub fn replace_keys(
+        &self,
+        path: &Path,
+        password: &[u8],
+        new_password: &[u8],
+        on_progress: OnProgress,
+    ) -> Result<KeysReplaced, String> {
+        let report = self.with_locked_vault(path, password, |vault| {
+            vault
+                .replace_keys(new_password, on_progress)
+                .map_err(|e| match e {
+                    Error::Io(e) => {
+                        format!("The keys were not replaced, and the vault is as it was: {e}.")
+                    }
+                    other => friendly(&other),
+                })
+        })?;
+        log::info!(
+            "replacing the keys of {}: done {}, {} files, {} problems, stopped {}, leftovers {}",
+            path.display(),
+            report.recovery.is_some(),
+            report.files,
+            report.problems.len(),
+            report.cancelled,
+            report.leftovers
+        );
+        if report.recovery.is_some() {
+            let k = key(path);
+            // The user must get to see the new recovery key, whatever happens here.
+            if let Err(e) = self.update_settings(|s| {
+                if let Some(e) = s.vaults.iter_mut().find(|e| key(&e.path) == k) {
+                    e.backup_has_old_keys = e.backed_up.is_some();
+                }
+            }) {
+                log::warn!("{e}");
+            }
+            self.changed();
+        }
+        Ok(report)
+    }
+
+    /// Vaults that were backed up once, but not lately.
+    pub fn backups_due(&self) -> Vec<String> {
+        let oldest = now().saturating_sub(BACKUP_DUE_DAYS * DAY);
+        self.settings()
+            .vaults
+            .into_iter()
+            .filter(|e| e.backed_up.is_some_and(|t| t < oldest))
+            .map(|e| e.name)
+            .collect()
+    }
+
     pub fn change_password(&self, path: &Path, current: &[u8], new: &[u8]) -> Result<(), String> {
-        let mut vault = Vault::unlock(path, current).map_err(|e| friendly(&e))?;
-        vault.change_password(new).map_err(|e| friendly(&e))?;
-        log::info!("changed password of {}", path.display());
-        Ok(())
+        self.while_busy(path, || {
+            let mut vault = Vault::unlock(path, current).map_err(|e| friendly(&e))?;
+            vault.change_password(new).map_err(|e| friendly(&e))?;
+            log::info!("changed password of {}", path.display());
+            Ok(())
+        })
+        .unwrap_or_else(|| {
+            Err("File Locker is still working on this vault. Try again in a moment.".into())
+        })
     }
 
     /// Opens a vault with its recovery key and sets a new password. Returns
@@ -481,6 +652,23 @@ impl App {
 
 pub const WINFSP_MISSING: &str =
     "WinFsp, which File Locker needs to open vaults as drives, is not installed. Reinstall File Locker to add it.";
+
+const DAY: u64 = 24 * 60 * 60;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn backup_age(backed_up: Option<u64>, now: u64) -> String {
+    match backed_up.map(|t| now.saturating_sub(t) / DAY) {
+        None => "No backup yet".into(),
+        Some(0) => "Backed up in the last 24 hours".into(),
+        Some(1) => "Backed up 1 day ago".into(),
+        Some(days) => format!("Backed up {days} days ago"),
+    }
+}
 
 const LOCKED_MEANWHILE: &str =
     "All vaults were locked while this one was being unlocked. Enter the password again.";
@@ -559,6 +747,7 @@ pub fn friendly(error: &Error) -> String {
         Error::WrongPassword => "That password is not correct.".into(),
         Error::WrongRecoveryKey => "That recovery key does not belong to this vault.".into(),
         Error::InvalidRecoveryKey(why) => format!("That is not a valid recovery key: {why}."),
+        Error::InUse => "The vault is in use by another window or program. Lock it there, then try again.".into(),
         Error::NotAVault(path) if !path.exists() => format!(
             "The vault folder “{}” was not found. If it is on a USB stick or another drive, connect it and try again. If you moved it, remove it from the list and use “Add existing”.",
             path.display()
@@ -569,6 +758,10 @@ pub fn friendly(error: &Error) -> String {
                 .into()
         }
         Error::Corrupt(_) | Error::Integrity(_) => format!("The vault is damaged: {error}."),
+        Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+            "There is not enough free memory to open the vault. Close other programs and try again."
+                .into()
+        }
         Error::Io(e) => format!("The vault folder could not be read or written: {e}."),
         other => other.to_string(),
     }
@@ -669,6 +862,80 @@ mod tests {
             .unlock(&tmp.path().join("gone"), b"x", &AtomicBool::new(false))
             .unwrap_err();
         assert!(why.contains("was not found"), "{why}");
+    }
+
+    #[test]
+    fn check_and_back_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let (root, vault, _) = app.create_vault(tmp.path(), "V", b"some password").unwrap();
+        vault.create_file("/a").unwrap();
+        drop(vault);
+        assert_eq!(app.vaults()[0].backup, "No backup yet");
+        let report = app
+            .check_vault(&root, b"some password", &mut |_| true)
+            .unwrap();
+        assert_eq!((report.files, report.problems.len()), (1, 0));
+        assert!(app.check_vault(&root, b"wrong", &mut |_| true).is_err());
+
+        let dest = App::backup_folder(&root, &tmp.path().join("usb"));
+        assert_eq!(dest, tmp.path().join("usb").join("V backup"));
+        app.back_up(&root, b"some password", &dest, &mut |_| true)
+            .unwrap();
+        assert_eq!(app.vaults()[0].backup, "Backed up in the last 24 hours");
+        assert_eq!(App::backup_folder(&root, &dest), dest);
+        assert!(dest.join(MARKER_FILE).exists());
+        assert!(app.backups_due().is_empty());
+        app.update_settings(|s| s.vaults[0].backed_up = Some(now() - 31 * DAY))
+            .unwrap();
+        assert_eq!(app.backups_due(), ["V"]);
+        assert_eq!(app.vaults()[0].backup, "Backed up 31 days ago");
+
+        // The marker file does not get in the way of the next backup.
+        app.back_up(&root, b"some password", &dest, &mut |_| true)
+            .unwrap();
+        let taken = tmp.path().join("taken");
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("x"), b"x").unwrap();
+        assert!(app
+            .back_up(&root, b"some password", &taken, &mut |_| true)
+            .unwrap_err()
+            .contains("not a backup"));
+    }
+
+    #[test]
+    fn replace_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let (root, vault, first) = app.create_vault(tmp.path(), "V", b"some password").unwrap();
+        vault.create_file("/a").unwrap();
+        drop(vault);
+        let dest = tmp.path().join("backup");
+        let back_up = |password: &[u8]| app.back_up(&root, password, &dest, &mut |_| true);
+        back_up(b"some password").unwrap();
+
+        assert!(app.replace_recovery_key(&root, b"wrong").is_err());
+        let second = app.replace_recovery_key(&root, b"some password").unwrap();
+        let recover =
+            |key: &RecoveryKey| app.recover(&root, &key.to_display_string(), b"some password");
+        assert!(recover(&first).is_err());
+        recover(&second).unwrap();
+        assert_eq!(app.vaults()[0].backup, "Backed up in the last 24 hours");
+
+        let stopped = app
+            .replace_keys(&root, b"some password", b"new password", &mut |_| false)
+            .unwrap();
+        assert!(stopped.cancelled && stopped.recovery.is_none());
+        assert_eq!(app.vaults()[0].backup, "Backed up in the last 24 hours");
+        let report = app
+            .replace_keys(&root, b"some password", b"new password", &mut |_| true)
+            .unwrap();
+        assert!(report.recovery.is_some());
+        assert!(app.vaults()[0].backup.contains("old keys"));
+        assert!(back_up(b"some password").is_err());
+        back_up(b"new password").unwrap();
+        assert_eq!(app.vaults()[0].backup, "Backed up in the last 24 hours");
+        Vault::unlock(&dest, b"new password").unwrap();
     }
 
     #[test]
