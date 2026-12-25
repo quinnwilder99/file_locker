@@ -6,6 +6,14 @@ import {
     ScrollView, Switch, AboutSlint,
 } from "std-widgets.slint";
 
+// A backup, or an earlier version in it, in the restore window.
+export struct RestoreRow {
+    title: string,
+    detail: string,
+    // The drive it is open as, or empty.
+    drive: string,
+}
+
 export struct VaultRow {
     name: string,
     path: string,
@@ -258,6 +266,7 @@ component VaultCard inherits Rectangle {
     callback show-folder;
     callback check;
     callback back-up;
+    callback restore;
     callback remove;
     border-radius: 8px;
     background: Theme.card;
@@ -362,6 +371,13 @@ component VaultCard inherits Rectangle {
                 }
 
                 Button {
+                    text: "Restore from backup…";
+                    clicked => {
+                        root.restore();
+                    }
+                }
+
+                Button {
                     text: "Check vault…";
                     clicked => {
                         root.check();
@@ -419,6 +435,7 @@ export component MainWindow inherits Window {
     callback show-folder(int);
     callback check(int);
     callback back-up(int);
+    callback restore(int);
     callback remove(int);
     callback create;
     callback add-existing;
@@ -511,6 +528,9 @@ export component MainWindow inherits Window {
                     }
                     back-up => {
                         root.back-up(index);
+                    }
+                    restore => {
+                        root.restore(index);
                     }
                     remove => {
                         root.remove(index);
@@ -1511,6 +1531,150 @@ export component CareDialog inherits Window {
                 }
                 if root.state == 2: Button {
                     text: "Close";
+                    primary: true;
+                    clicked => {
+                        root.dismiss();
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component RestoreDialog inherits Window {
+    title: "Restore from backup";
+    icon: @image-url("../assets/app.png");
+    width: 540px;
+    height: 560px;
+    in property <string> vault-name;
+    in-out property <string> location;
+    in-out property <string> password;
+    in property <[RestoreRow]> rows;
+    in property <string> message;
+    in property <bool> message-is-error;
+    in property <bool> busy;
+    callback browse;
+    callback location-edited(string);
+    callback open(int);
+    callback close-backup(int);
+    callback dismiss;
+    forward-focus: keys;
+    public function focus-first() {
+        pw.focus();
+    }
+    keys := DialogKeys {
+        escape => {
+            root.dismiss();
+        }
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+            Title {
+                title: "Restore “" + root.vault-name + "”";
+            }
+            Note {
+                height: 48px;
+                text: "Opens the backup as a drive that cannot be changed, so you can copy back what you need. Earlier versions hold files that a later backup replaced or deleted, as they were before. They are kept for 90 days.";
+            }
+
+            Label {
+                text: "Backup";
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    text <=> root.location;
+                    placeholder-text: "The folder of the backup";
+                    edited(text) => {
+                        root.location-edited(text);
+                    }
+                }
+
+                Button {
+                    text: "Browse…";
+                    clicked => {
+                        root.browse();
+                    }
+                }
+            }
+
+            Label {
+                text: "Vault password";
+            }
+
+            pw := LineEdit {
+                input-type: InputType.password;
+                text <=> root.password;
+                accepted(text) => {
+                    if !root.busy && text != "" && root.rows.length > 0 && root.rows[0].drive == "" {
+                        root.open(0);
+                    }
+                }
+            }
+
+            ListView {
+                vertical-stretch: 1;
+                for row[index] in root.rows: VerticalLayout {
+                    padding-bottom: 6px;
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.card;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+                        height: 56px;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                spacing: 1px;
+                                Text {
+                                    text: row.title;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: row.drive != "" ? "Open, read-only, as drive " + row.drive : row.detail;
+                                    font-size: 11px;
+                                    color: row.drive != "" ? Theme.success : Palette.foreground;
+                                    opacity: row.drive != "" ? 1 : 0.7;
+                                    overflow: elide;
+                                }
+                            }
+
+                            if row.drive == "": RowButton {
+                                text: "Open";
+                                enabled: !root.busy && root.password != "";
+                                clicked => {
+                                    root.open(index);
+                                }
+                            }
+                            if row.drive != "": RowButton {
+                                text: "Close";
+                                clicked => {
+                                    root.close-backup(index);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.message;
+                font-size: 12px;
+                wrap: word-wrap;
+                color: root.message-is-error ? Theme.error : Palette.foreground;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                Button {
+                    text: "Done";
                     primary: true;
                     clicked => {
                         root.dismiss();

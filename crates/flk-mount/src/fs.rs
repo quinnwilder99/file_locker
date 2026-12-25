@@ -17,12 +17,17 @@ use crate::win;
 
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const CLEANUP_DELETE: u32 = 0x01;
+/// Access rights that change a file: write data, append, write extended
+/// attributes, write attributes, delete, write the security descriptor or owner.
+const WRITE_ACCESS: u32 =
+    0x0002 | 0x0004 | 0x0010 | 0x0100 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x2000;
 
 // NTSTATUS codes returned to Windows.
 const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001;
+const STATUS_MEDIA_WRITE_PROTECTED: u32 = 0xC000_00A2;
 const STATUS_END_OF_FILE: u32 = 0xC000_0011;
 const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
 const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
@@ -50,6 +55,7 @@ fn to_nt(e: Error) -> FspError {
         Error::NotADirectory(_) => STATUS_NOT_A_DIRECTORY,
         Error::InvalidName(_) | Error::NameTooLong(_) => STATUS_OBJECT_NAME_INVALID,
         Error::NotAllowed(_) => STATUS_ACCESS_DENIED,
+        Error::ReadOnly => STATUS_MEDIA_WRITE_PROTECTED,
         Error::Integrity(_) => STATUS_DATA_ERROR,
         Error::Corrupt(_) => STATUS_FILE_CORRUPT_ERROR,
         Error::Io(_) => 0,
@@ -292,10 +298,14 @@ impl FileSystemContext for VaultFs {
         &self,
         file_name: &U16CStr,
         _create_options: u32,
-        _granted_access: u32,
+        granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Handle> {
         let path = self.find(file_name)?;
+        // Like a write-protected disk: refused at once, not on the first write.
+        if self.vault.is_read_only() && granted_access & WRITE_ACCESS != 0 {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
         self.open_path(path, None, file_info)
     }
 
@@ -317,6 +327,9 @@ impl FileSystemContext for VaultFs {
         _extra_buffer_is_reparse_point: bool,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Handle> {
+        if self.vault.is_read_only() {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
         let path = vault_path(file_name)?;
         let (parent, name) = split_parent(&path);
         let parent = self
@@ -520,6 +533,9 @@ impl FileSystemContext for VaultFs {
         _file_name: &U16CStr,
         delete_file: bool,
     ) -> winfsp::Result<()> {
+        if delete_file && self.vault.is_read_only() {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
         if delete_file
             && context.entry.kind == EntryKind::Dir
             && !self.vault.list(&context.path()).map_err(to_nt)?.is_empty()

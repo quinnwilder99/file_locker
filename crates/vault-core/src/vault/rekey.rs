@@ -29,7 +29,7 @@ use super::care::{copy_times, OnProgress, Problem, Progress, Survey, Watched, ST
 use super::{password_slot, recovery_slot, remove_storage, DirRef, Entry, EntryKind, Node, Vault};
 use crate::config::{VaultConfig, BACKUP_FILE, CONFIG_FILE};
 use crate::content::Sealer;
-use crate::fs_util::{read_small, write_atomic, write_atomic_with};
+use crate::fs_util::{free_space, read_small, write_atomic, write_atomic_with};
 use crate::in_use::{Marker, Use};
 use crate::journal::{JOURNAL_DIR, JOURNAL_SUFFIX};
 use crate::keys::{MasterKey, RecoveryKey};
@@ -166,6 +166,7 @@ impl Vault {
     /// still opens copies made before; if someone else may know it, use
     /// [`replace_keys`](Self::replace_keys).
     pub fn replace_recovery_key(&mut self) -> Result<RecoveryKey> {
+        self.writable()?;
         let recovery = RecoveryKey::generate()?;
         let mut config = self.config.clone();
         config.replace_slot(recovery_slot(&self.master, &recovery)?);
@@ -186,6 +187,7 @@ impl Vault {
         new_password: &[u8],
         on_progress: OnProgress,
     ) -> Result<KeysReplaced> {
+        self.writable()?;
         let (_replacing, already) = Marker::create(&self.root, Use::ReplacingKeys);
         if already {
             return Err(Error::InUse);
@@ -527,31 +529,6 @@ fn fingerprint(survey: &Survey) -> Fingerprint {
             (f.stored.clone(), meta.map(|m| (m.len(), m.modified().ok())))
         })
         .collect()
-}
-
-/// Bytes this user can still write to the disk that holds `path`.
-#[cfg(windows)]
-fn free_space(path: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    // SAFETY: `wide` ends in NUL, `free` outlives the call, and the other
-    // results may be null.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0).then_some(free)
-}
-
-#[cfg(not(windows))]
-fn free_space(_path: &Path) -> Option<u64> {
-    None
 }
 
 /// Hashes what passes through.

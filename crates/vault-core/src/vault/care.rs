@@ -4,7 +4,7 @@
 //! Both must run while nothing else is changing the vault. Nothing decrypted is
 //! written anywhere: a backup is a copy of the encrypted files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::rekey::{RekeyInfo, Unfinished};
+use super::versions::{self, Before, Keeper};
 use super::{DirRef, EntryKind, Vault, CONTENTS_FILE, DIR_ID_FILE, LONG_NAME_FILE};
 use crate::config::{SlotKind, VaultConfig, BACKUP_FILE, CONFIG_FILE};
 use crate::fs_util::{
@@ -67,6 +68,10 @@ pub struct BackupReport {
     pub copied: u64,
     pub unchanged: u64,
     pub removed: u64,
+    /// Files the backup replaced or removed, kept as an earlier version.
+    pub versioned: u64,
+    /// Earlier versions deleted: expired, or to make room.
+    pub versions_removed: u64,
     /// Files no longer in the vault that were left in the backup, because
     /// there were suspiciously many or because the vault has problems.
     pub kept: u64,
@@ -90,13 +95,15 @@ struct BackupInfo {
 pub(super) struct Survey {
     pub(super) files: Vec<Found>,
     /// Small files that hold names and folder IDs.
-    parts: Vec<PathBuf>,
+    pub(super) parts: Vec<PathBuf>,
     pub(super) storages: HashSet<PathBuf>,
     pub(super) folders: u64,
     pub(super) bytes: u64,
     pub(super) problems: Vec<Problem>,
     /// Paths of entries that the drive does not show.
     hidden: Vec<String>,
+    /// By path in the vault: the small files of its entry (folder ID, long name).
+    pub(super) entry_parts: HashMap<String, Vec<PathBuf>>,
 }
 
 pub(super) struct Found {
@@ -138,12 +145,20 @@ impl Vault {
 
     /// Makes `dest` an exact, verified copy of the encrypted vault. `dest` must
     /// be missing, empty, or an earlier backup of this vault, of which only the
-    /// differences are written.
+    /// differences are written. What the backup held and would lose is kept in
+    /// an earlier version (see the `versions` module).
     ///
     /// Every file is authenticated before it goes into the backup, so damage
     /// never replaces a good copy, and is compared after it was written.
     pub fn back_up(&self, dest: &Path, on_progress: OnProgress) -> Result<BackupReport> {
         self.prepare_backup(dest)?;
+        // What the backup holds before anything changes, under these keys.
+        let same_keys = dest.join(self.relative(&self.root_dir().storage)?).is_dir();
+        let before = if same_keys {
+            Some(Before::read(self, dest)?)
+        } else {
+            None
+        };
         write_info(dest, last_completed(dest))?;
         let config = if self.keys_in_doubt() {
             // What opened the vault is good, at least.
@@ -163,6 +178,24 @@ impl Vault {
         }
 
         let survey = self.survey()?;
+        let mut keeper = before.map(|b| Keeper::new(dest, b, config.to_json()));
+        let mut report = BackupReport::default();
+        // Versions go first when the backup drive is too full for the changes.
+        let needed: u64 = survey
+            .files
+            .iter()
+            .map(|f| {
+                let size = fs::metadata(&f.stored).map_or(0, |m| m.len());
+                let target = self.relative(&f.stored).map(|r| dest.join(r));
+                let there = target.ok().and_then(|t| fs::metadata(t).ok());
+                if there.is_some_and(|m| m.len() == size) {
+                    0
+                } else {
+                    size
+                }
+            })
+            .sum();
+        report.versions_removed += versions::make_space(dest, needed)?;
         let wanted = survey.files.len() + survey.parts.len();
         for storage in &survey.storages {
             let target = dest.join(self.relative(storage)?);
@@ -193,10 +226,10 @@ impl Vault {
         );
 
         let parts = survey.parts.clone();
-        let mut report = BackupReport::default();
         report.check = self.examine(survey, on_progress, &mut |stored| {
-            let target = dest.join(self.relative(stored)?);
-            if mirror(stored, &target, dest)? {
+            let rel = self.relative(stored)?;
+            let target = dest.join(&rel);
+            if mirror(stored, &target, dest, &rel, keeper.as_mut())? {
                 report.copied += 1;
             } else {
                 report.unchanged += 1;
@@ -230,6 +263,13 @@ impl Vault {
             report.kept = extras.len() as u64;
         } else {
             for extra in &extras {
+                let rel = extra.strip_prefix(dest).expect("found under dest");
+                if let Some(keeper) = keeper.as_mut() {
+                    if keeper.keep(rel)? {
+                        report.removed += 1;
+                        continue;
+                    }
+                }
                 // Of a link to a folder, `remove_dir` removes only the link.
                 if fs::symlink_metadata(extra)?.is_symlink() && extra.is_dir() {
                     fs::remove_dir(extra)?;
@@ -245,6 +285,13 @@ impl Vault {
             let target = dest.join(self.relative(folder)?);
             copy_times(&fs::metadata(folder)?, &target)?;
         }
+        if let Some(keeper) = keeper {
+            report.versioned = keeper.files;
+            keeper.finish()?;
+        }
+        let root = self.relative(&self.root_dir().storage)?;
+        versions::update_configs(dest, &root, &config.to_json())?;
+        report.versions_removed += versions::remove_expired(dest)?;
         write_info(dest, Some(now()))?;
         Ok(report)
     }
@@ -460,6 +507,8 @@ impl Vault {
             }
             if node.long_name.is_some() {
                 survey.parts.push(node.path.join(LONG_NAME_FILE));
+                let parts = survey.entry_parts.entry(path.clone()).or_default();
+                parts.push(node.path.join(LONG_NAME_FILE));
             }
             match entry.kind {
                 EntryKind::File => {
@@ -471,6 +520,8 @@ impl Vault {
                     Ok(child) => {
                         survey.folders += 1;
                         survey.parts.push(node.dir_id());
+                        let parts = survey.entry_parts.entry(path.clone()).or_default();
+                        parts.push(node.dir_id());
                         if survey.storages.insert(child.storage.clone()) {
                             folders.push((child, path));
                         } else {
@@ -540,6 +591,9 @@ impl Vault {
 
     /// Restores whichever of `vault.json` and its spare copy is damaged.
     fn repair_config(&self) -> Result<Vec<String>> {
+        if self.read_only {
+            return Ok(Vec::new());
+        }
         let main = VaultConfig::read(&self.root, CONFIG_FILE);
         let spare = VaultConfig::read(&self.root, BACKUP_FILE);
         let (good, damaged) = match (main, spare) {
@@ -577,9 +631,15 @@ impl Read for Watched<'_, '_> {
     }
 }
 
-/// Makes `target` the same as the file `stored`. Returns whether anything had
-/// to be written.
-fn mirror(stored: &Path, target: &Path, dest: &Path) -> Result<bool> {
+/// Makes `target`, `rel` in the backup `dest`, the same as the file `stored`.
+/// What it replaces goes to `keeper`. Returns whether anything had to be written.
+fn mirror(
+    stored: &Path,
+    target: &Path,
+    dest: &Path,
+    rel: &Path,
+    keeper: Option<&mut Keeper>,
+) -> Result<bool> {
     let mut source = File::open(stored)?;
     let meta = source.metadata()?;
     let same = match File::open(target) {
@@ -587,6 +647,9 @@ fn mirror(stored: &Path, target: &Path, dest: &Path) -> Result<bool> {
         _ => false,
     };
     if !same {
+        if let Some(keeper) = keeper {
+            keeper.keep(rel)?;
+        }
         make_room(dest, target)?;
         let mut from = File::open(stored)?;
         let written = write_atomic_with(target, |w| {

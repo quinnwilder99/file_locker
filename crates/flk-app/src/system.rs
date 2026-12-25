@@ -38,6 +38,43 @@ const CF_UNICODETEXT: u32 = 13;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "File Locker";
 
+/// Like "24 Dec 2026, 15:30", in this PC's time zone.
+pub fn local_time(time: std::time::SystemTime) -> String {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let Ok(since) = time.duration_since(std::time::UNIX_EPOCH) else {
+        return String::new();
+    };
+    // 100 ns intervals since 1601.
+    let ticks = since.as_secs() * 10_000_000 + 116_444_736_000_000_000;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: plain conversions between structures that outlive the calls.
+    let local = unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&file_time, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0
+        {
+            return String::new();
+        }
+        local
+    };
+    format!(
+        "{} {} {}, {:02}:{:02}",
+        local.wDay,
+        MONTHS[usize::from(local.wMonth.clamp(1, 12)) - 1],
+        local.wYear,
+        local.wHour,
+        local.wMinute
+    )
+}
+
 /// NUL-terminated UTF-16.
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()

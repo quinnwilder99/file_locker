@@ -162,3 +162,31 @@ fn doubts_and_omissions_are_told() {
     let (ok, text) = flk(dir, &["ls", "v"]);
     assert!(ok && !text.contains("Warning"), "{text}");
 }
+
+#[test]
+fn earlier_versions_from_a_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    assert!(flk(dir, &["create", "v"]).0);
+    fs::write(dir.join("plan.txt"), "first").unwrap();
+    assert!(flk(dir, &["import", "v", "plan.txt"]).0);
+    assert!(flk(dir, &["backup", "v", "b"]).0);
+    let (ok, text) = flk(dir, &["versions", "b"]);
+    assert!(ok && text.contains("No earlier versions"), "{text}");
+
+    fs::write(dir.join("plan.txt"), "second").unwrap();
+    assert!(flk(dir, &["import", "v", "plan.txt", "--replace"]).0);
+    assert!(flk(dir, &["backup", "v", "b"]).0);
+    let (ok, text) = flk(dir, &["versions", "b"]);
+    assert!(ok && text.contains("1 files"), "{text}");
+    let version = text.split("  ").next().unwrap().trim().to_string();
+
+    let (ok, text) = flk(dir, &["export", &version, "old", "--backup"]);
+    assert!(ok, "{text}");
+    assert_eq!(
+        fs::read_to_string(dir.join("old/plan.txt")).unwrap(),
+        "first"
+    );
+    let (ok, text) = flk(dir, &["ls", "b", "--backup"]);
+    assert!(ok && text.contains("/plan.txt"), "{text}");
+}

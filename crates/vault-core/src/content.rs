@@ -282,6 +282,7 @@ pub struct VaultFile {
     broken: bool,
     journal_dir: PathBuf,
     journal: Option<Journal>,
+    read_only: bool,
 }
 
 impl VaultFile {
@@ -318,6 +319,7 @@ impl VaultFile {
                 broken: false,
                 journal_dir: journal_dir.into(),
                 journal: None,
+                read_only: false,
             })
         })();
         if result.is_err() {
@@ -334,6 +336,21 @@ impl VaultFile {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => File::open(path)?,
             Err(e) => return Err(e.into()),
         };
+        Self::open_with(content_key, path, Some(journal_dir), file)
+    }
+
+    /// Opens a file only for reading. Nothing on the disk changes: an
+    /// interrupted change is not repaired.
+    pub(crate) fn open_read_only(content_key: &[u8; 32], path: &Path) -> Result<Self> {
+        Self::open_with(content_key, path, None, File::open(path)?)
+    }
+
+    fn open_with(
+        content_key: &[u8; 32],
+        path: &Path,
+        journal_dir: Option<&Path>,
+        file: File,
+    ) -> Result<Self> {
         let disk = Disk::new(file, path);
         let impossible = || Error::Corrupt("file has an impossible size".into());
         if disk.len()? < HEADER_LEN as u64 {
@@ -343,8 +360,10 @@ impl VaultFile {
         disk.read_at(0, &mut header)?;
         let (header_nonce, file_key) = open_header(content_key, &header)?;
         let cipher = cipher(&file_key);
-        if journal::path_for(journal_dir, &header_nonce).exists() {
-            journal::recover(journal_dir, &disk, &cipher, &header_nonce)?;
+        if let Some(journal_dir) = journal_dir {
+            if journal::path_for(journal_dir, &header_nonce).exists() {
+                journal::recover(journal_dir, &disk, &cipher, &header_nonce)?;
+            }
         }
         let len = plaintext_len(disk.len()?).ok_or_else(impossible)?;
         Ok(Self {
@@ -356,8 +375,9 @@ impl VaultFile {
             base_flushed: false,
             dirty: false,
             broken: false,
-            journal_dir: journal_dir.into(),
+            journal_dir: journal_dir.map(Path::to_path_buf).unwrap_or_default(),
             journal: None,
+            read_only: journal_dir.is_none(),
         })
     }
 
@@ -453,6 +473,9 @@ impl VaultFile {
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
         self.check_usable()?;
         change(self)?;
         if self

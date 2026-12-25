@@ -289,6 +289,75 @@ impl App {
         unlocked.get(&key(path)).is_some_and(|u| u.keys_in_doubt)
     }
 
+    /// Opens the backup `folder` of the vault at `path`, or an earlier version
+    /// in it, as a read-only drive. Returns the drive. It is locked like any
+    /// vault, including by "lock all" and the automatic locks.
+    pub fn open_backup(
+        &self,
+        path: &Path,
+        folder: &Path,
+        password: &[u8],
+    ) -> Result<String, String> {
+        if let Some(drive) = self.drive(folder) {
+            return Ok(drive);
+        }
+        if !flk_mount::winfsp_available() {
+            return Err(WINFSP_MISSING.into());
+        }
+        let epoch = self.lock_epoch();
+        let backup = Vault::open_backup(folder, password).map_err(|e| match e {
+            Error::WrongPassword => "That password does not open this backup. If you changed the password or replaced the keys after it was made, try the password you had then.".to_string(),
+            Error::NotAVault(_) => format!("No backup was found in “{}”.", folder.display()),
+            e => friendly(&e),
+        })?;
+        // A letter that looked free may be taken in the meantime: try another.
+        let mut backup = Some(backup);
+        let mut last = String::new();
+        let mut mounted = None;
+        for _ in 0..3 {
+            let drive = flk_mount::free_drive_letter().ok_or("There is no free drive letter.")?;
+            let vault = match backup.take() {
+                Some(vault) => vault,
+                None => Vault::open_backup(folder, password).map_err(|e| friendly(&e))?,
+            };
+            match flk_mount::mount(vault, &drive) {
+                Ok(mount) => {
+                    mounted = Some((mount, drive));
+                    break;
+                }
+                Err(MountError::WinFspMissing) => return Err(WINFSP_MISSING.into()),
+                Err(MountError::Failed(why)) => last = why,
+            }
+        }
+        let (mount, drive) = mounted
+            .ok_or_else(|| format!("The backup could not be opened as a drive ({last})."))?;
+        let name = self.entry(path).map_or_else(|| "Vault".into(), |e| e.name);
+        {
+            let mut unlocked = self.unlocked.lock().unwrap();
+            if self.lock_epoch() != epoch {
+                drop(unlocked);
+                drop(mount);
+                return Err(LOCKED_MEANWHILE.into());
+            }
+            unlocked.insert(
+                key(folder),
+                Unlocked {
+                    mount,
+                    drive: drive.clone(),
+                    root: folder.to_path_buf(),
+                    name: format!("{name} (backup)"),
+                    keys_in_doubt: false,
+                },
+            );
+        }
+        log::info!(
+            "opened the backup {} read-only at {drive}",
+            folder.display()
+        );
+        self.changed();
+        Ok(drive)
+    }
+
     /// Pass this to [`mount_vault`](Self::mount_vault), read before the slow
     /// work that leads up to it.
     pub fn lock_epoch(&self) -> u64 {
@@ -821,6 +890,37 @@ mod tests {
         app.unlock(&root, b"password", &go).unwrap();
         assert!(app.keys_in_doubt(&root));
         app.lock_all(true).unwrap();
+    }
+
+    #[test]
+    fn a_backup_opens_read_only_and_locks_with_everything() {
+        if !flk_mount::winfsp_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let (root, folder) = (tmp.path().join("v"), tmp.path().join("b"));
+        let kdf = vault_core::KdfParams {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let (vault, _) = Vault::create(&root, b"password", kdf).unwrap();
+        vault.back_up(&folder, &mut |_| true).unwrap();
+        drop(vault);
+        app.add_vault(&root).unwrap();
+        let wrong = app.open_backup(&root, &folder, b"wrong").unwrap_err();
+        assert!(wrong.contains("does not open this backup"), "{wrong}");
+        let drive = app.open_backup(&root, &folder, b"password").unwrap();
+        assert_eq!(app.drive(&folder), Some(drive.clone()));
+        assert!(fs::write(format!("{drive}\\x"), b"x").is_err());
+        // Not listed as a vault, but locked with them.
+        assert_eq!(app.vaults().len(), 1);
+        assert!(!app.vaults()[0].unlocked);
+        assert!(app.any_unlocked());
+        let locked = app.lock_all(false).unwrap();
+        assert_eq!(locked, ["v (backup)"]);
+        assert_eq!(app.drive(&folder), None);
     }
 
     #[test]

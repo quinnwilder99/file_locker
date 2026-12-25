@@ -40,6 +40,10 @@ pub enum Error {
     #[error("the vault is in use by another window or program; lock it there first")]
     InUse,
 
+    /// Opened with [`Vault::open_backup`](crate::Vault::open_backup).
+    #[error("the vault is open read-only")]
+    ReadOnly,
+
     #[error("invalid name {0:?}")]
     InvalidName(String),
 

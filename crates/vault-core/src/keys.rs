@@ -90,6 +90,12 @@ impl MasterKey {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0[..]
     }
+
+    pub(crate) fn duplicate(&self) -> Self {
+        let mut key = SecretBytes::zeroed();
+        key.copy_from_slice(&self.0[..]);
+        Self(key)
+    }
 }
 
 /// Independent subkeys derived from the master key with HKDF-SHA-256.

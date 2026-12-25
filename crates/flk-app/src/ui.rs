@@ -36,6 +36,8 @@ pub struct Ui {
     about: AboutDialog,
     care: CareDialog,
     keys: KeysDialog,
+    restore: RestoreDialog,
+    restore_rows: Rc<VecModel<RestoreRow>>,
     /// The vault list shown in the main window, updated row by row so that
     /// buttons are not recreated (and clicks not lost) on every refresh.
     rows: Rc<VecModel<VaultRow>>,
@@ -56,6 +58,9 @@ struct State {
     care_path: Option<PathBuf>,
     care_cancel: Arc<AtomicBool>,
     keys_path: Option<PathBuf>,
+    restore_path: Option<PathBuf>,
+    /// The folder each row of the restore window opens.
+    restore_folders: Vec<PathBuf>,
     keys_cancel: Arc<AtomicBool>,
     /// The new recovery key, until the user has saved it.
     keys_text: Zeroizing<String>,
@@ -124,10 +129,13 @@ pub fn init(app: Arc<App>) -> Result<(), slint::PlatformError> {
         about: AboutDialog::new()?,
         care: CareDialog::new()?,
         keys: KeysDialog::new()?,
+        restore: RestoreDialog::new()?,
+        restore_rows: Rc::new(VecModel::default()),
         rows: Rc::new(VecModel::default()),
         state: RefCell::new(State::default()),
     });
     ui.main.set_vaults(ModelRc::from(ui.rows.clone()));
+    ui.restore.set_rows(ModelRc::from(ui.restore_rows.clone()));
     wire_main(&ui);
     wire_unlock(&ui);
     wire_create(&ui);
@@ -137,6 +145,7 @@ pub fn init(app: Arc<App>) -> Result<(), slint::PlatformError> {
     wire_move(&ui);
     wire_care(&ui);
     wire_keys(&ui);
+    wire_restore(&ui);
     refresh_now(&ui);
     UI.with(|u| *u.borrow_mut() = Some(ui));
     Ok(())
@@ -243,6 +252,7 @@ fn quit() {
             ui.about.window(),
             ui.care.window(),
             ui.keys.window(),
+            ui.restore.window(),
         ] {
             let _ = window.hide();
         }
@@ -252,7 +262,174 @@ fn quit() {
 
 // ---------------------------------------------------------------- main window
 
+// ---------------------------------------------------------------- restore
+
+fn open_restore(ui: &Rc<Ui>, path: PathBuf) {
+    let d = &ui.restore;
+    let entry = ui.app.entry(&path);
+    let folder = entry.as_ref().and_then(|e| e.backup.clone());
+    d.set_vault_name(entry.map(|e| e.name).unwrap_or_default().into());
+    d.set_password("".into());
+    d.set_message("".into());
+    d.set_busy(false);
+    d.set_location(
+        folder
+            .as_ref()
+            .map(|f| f.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.state.borrow_mut().restore_path = Some(path);
+    fill_restore(ui);
+    present(ui, "restore", d.window());
+    d.invoke_focus_first();
+}
+
+/// Lists the backup in the location field, and its earlier versions.
+fn fill_restore(ui: &Ui) {
+    let d = &ui.restore;
+    let folder = PathBuf::from(d.get_location().trim());
+    let mut rows = Vec::new();
+    let mut folders = Vec::new();
+    if folder.as_os_str().is_empty() {
+        d.set_message("Choose the folder of the backup.".into());
+        d.set_message_is_error(false);
+    } else if !folder.join("backup.json").is_file() {
+        d.set_message(format!("No backup was found in “{}”.", folder.display()).into());
+        d.set_message_is_error(true);
+    } else {
+        let made = Vault::backup_time(&folder)
+            .map(|t| format!("Made {}", system::local_time(t)))
+            .unwrap_or_else(|| "Not completed".into());
+        rows.push(RestoreRow {
+            title: "Latest backup".into(),
+            detail: made.into(),
+            drive: ui.app.drive(&folder).unwrap_or_default().into(),
+        });
+        folders.push(folder.clone());
+        for v in Vault::backup_versions(&folder) {
+            rows.push(RestoreRow {
+                title: format!("Replaced or deleted on {}", system::local_time(v.made)).into(),
+                detail: format!(
+                    "{}, as they were before that backup",
+                    count(v.files, "file")
+                )
+                .into(),
+                drive: ui.app.drive(&v.path).unwrap_or_default().into(),
+            });
+            folders.push(v.path);
+        }
+    }
+    // Row by row, so that a button is not replaced just as it is clicked.
+    use slint::Model;
+    let model = &ui.restore_rows;
+    for (i, row) in rows.iter().enumerate() {
+        match model.row_data(i) {
+            Some(old) if old == *row => {}
+            Some(_) => model.set_row_data(i, row.clone()),
+            None => model.push(row.clone()),
+        }
+    }
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    ui.state.borrow_mut().restore_folders = folders;
+}
+
+fn wire_restore(ui: &Rc<Ui>) {
+    let d = &ui.restore;
+    d.on_browse(|| {
+        with_ui(|ui| {
+            if let Some(picked) = rfd::FileDialog::new()
+                .set_title("Choose the folder of the backup")
+                .pick_folder()
+            {
+                ui.restore.set_location(picked.display().to_string().into());
+                ui.restore.set_message("".into());
+                fill_restore(ui);
+            }
+        });
+    });
+    d.on_location_edited(|_| {
+        with_ui(|ui| {
+            ui.restore.set_message("".into());
+            fill_restore(ui);
+        });
+    });
+    d.on_open(|index| {
+        with_ui(|ui| {
+            let d = &ui.restore;
+            let state = ui.state.borrow();
+            let (Some(path), Some(folder)) = (
+                state.restore_path.clone(),
+                state.restore_folders.get(index as usize).cloned(),
+            ) else {
+                return;
+            };
+            drop(state);
+            let password = Zeroizing::new(d.get_password().to_string());
+            d.set_busy(true);
+            d.set_message("Opening…".into());
+            d.set_message_is_error(false);
+            let app = ui.app.clone();
+            spawn(move || {
+                let result = app.open_backup(&path, &folder, password.as_bytes());
+                post(move |ui| {
+                    let d = &ui.restore;
+                    d.set_busy(false);
+                    match result {
+                        Ok(drive) => {
+                            d.set_message(
+                                "Copy what you need back into the vault, then close the backup."
+                                    .into(),
+                            );
+                            system::open_in_explorer(&format!("{drive}\\"));
+                        }
+                        Err(e) => {
+                            d.set_message(e.into());
+                            d.set_message_is_error(true);
+                        }
+                    }
+                    fill_restore(ui);
+                });
+            });
+        });
+    });
+    d.on_close_backup(|index| {
+        with_ui(|ui| {
+            let folder = ui
+                .state
+                .borrow()
+                .restore_folders
+                .get(index as usize)
+                .cloned();
+            if let Some(folder) = folder {
+                // Read-only: nothing can be lost by closing it at once.
+                ui.app.lock(&folder, true);
+                fill_restore(ui);
+            }
+        });
+    });
+    d.on_dismiss(|| {
+        with_ui(|ui| close_restore(ui));
+    });
+    d.window().on_close_requested(|| {
+        with_ui(|ui| close_restore(ui));
+        slint::CloseRequestResponse::HideWindow
+    });
+}
+
+/// Hides the window. Backups that are open stay open until locked.
+fn close_restore(ui: &Ui) {
+    ui.restore.set_password("".into());
+    let _ = ui.restore.hide();
+}
+
 fn refresh_now(ui: &Rc<Ui>) {
+    // Backups may have been locked with everything else.
+    if ui.restore.window().is_visible() {
+        fill_restore(ui);
+    }
     let rows: Vec<VaultRow> = ui
         .app
         .vaults()
@@ -332,6 +509,13 @@ fn wire_main(ui: &Rc<Ui>) {
     });
     ui.main.on_back_up(|i| {
         with_ui(|ui| start_care(ui, i, true));
+    });
+    ui.main.on_restore(|i| {
+        with_ui(|ui| {
+            if let Some(v) = vault_at(ui, i) {
+                open_restore(ui, v.path);
+            }
+        });
     });
     ui.main.on_change_password(|i| {
         with_ui(|ui| {
@@ -1419,6 +1603,14 @@ fn describe_backup(report: &BackupReport, dest: &Path) -> (String, bool) {
         count(report.copied, "file"),
         report.unchanged,
     );
+    if report.versioned > 0 {
+        text.push_str(&format!(
+            "\n{} replaced or deleted since the last backup {} kept as an earlier version, for {} days: see “Restore from backup…”.",
+            count(report.versioned, "file"),
+            if report.versioned == 1 { "is" } else { "are" },
+            vault_core::KEEP_DAYS,
+        ));
+    }
     if !check.problems.is_empty() {
         text.push_str(&format!(
             "\n\nThe vault has {}. Damaged files were not copied; the backup keeps their last good copy, if it had one.\n",

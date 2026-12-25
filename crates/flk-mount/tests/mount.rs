@@ -219,3 +219,66 @@ fn mounted_drive_behaves_like_a_disk() {
         b"again"
     );
 }
+
+#[test]
+fn a_backup_mounts_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, dest) = (tmp.path().join("vault"), tmp.path().join("backup"));
+    let (vault, _) = Vault::create(&root, b"pw", TEST_KDF).unwrap();
+    vault.create_dir("/Docs").unwrap();
+    let mut file = vault.create_file("/Docs/a.txt").unwrap();
+    file.write_at(0, b"kept").unwrap();
+    file.sync().unwrap();
+    drop(file);
+    vault.back_up(&dest, &mut |_| true).unwrap();
+    let before: Vec<(PathBuf, Vec<u8>)> = files_under(&dest)
+        .into_iter()
+        .map(|p| (p.clone(), fs::read(&p).unwrap()))
+        .collect();
+
+    let backup = Vault::open_backup(&dest, b"pw").unwrap();
+    let letter = flk_mount::free_drive_letter().expect("a free drive letter");
+    let mounted = match flk_mount::mount(backup, &letter) {
+        Ok(m) => m,
+        Err(flk_mount::MountError::WinFspMissing) => {
+            eprintln!("skipping: WinFsp is not installed");
+            return;
+        }
+        Err(e) => panic!("{e:?}"),
+    };
+    let drive = PathBuf::from(format!("{letter}\\"));
+    let a = drive.join("Docs").join("a.txt");
+    assert_eq!(fs::read(&a).unwrap(), b"kept");
+    assert_eq!(names(&drive.join("Docs")), ["a.txt"]);
+    let refused = |r: std::io::Result<()>| {
+        let e = r.expect_err("must be refused");
+        // ERROR_WRITE_PROTECT
+        assert_eq!(e.raw_os_error(), Some(19), "{e:?}");
+    };
+    refused(fs::write(&a, b"changed"));
+    refused(fs::write(drive.join("new.txt"), b"new"));
+    refused(fs::create_dir(drive.join("New")));
+    refused(fs::remove_file(&a));
+    refused(fs::rename(&a, drive.join("Docs").join("b.txt")));
+    refused(OpenOptions::new().append(true).open(&a).map(|_| ()));
+    // Reading works with any program, including one that copies the folder.
+    let copy = tmp.path().join("copy");
+    let robocopy = std::process::Command::new("robocopy")
+        .arg(&drive)
+        .arg(&copy)
+        .args(["/E", "/NJH", "/NJS", "/NP"])
+        .output()
+        .unwrap();
+    assert!(
+        robocopy.status.code().is_some_and(|c| c < 8),
+        "{robocopy:?}"
+    );
+    assert_eq!(fs::read(copy.join("Docs").join("a.txt")).unwrap(), b"kept");
+    mounted.unmount();
+
+    let after: Vec<(PathBuf, Vec<u8>)> = files_under(&dest)
+        .into_iter()
+        .map(|p| (p.clone(), fs::read(&p).unwrap()))
+        .collect();
+    assert!(before == after, "the backup changed");
+}

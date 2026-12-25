@@ -16,6 +16,7 @@ pub(crate) mod care;
 #[cfg(test)]
 mod hostile_tests;
 pub(crate) mod rekey;
+pub(crate) mod versions;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
@@ -96,6 +97,8 @@ pub struct Vault {
     name_index: Mutex<HashMap<String, FolderIndex>>,
     /// Tells other processes that this vault is open.
     in_use: Marker,
+    /// Opened with [`open_backup`](Self::open_backup): nothing may change.
+    read_only: bool,
 }
 
 /// A folder's names, valid while its storage folder's modification time is
@@ -213,6 +216,62 @@ impl Vault {
         Self::open_existing(root, config, master)
     }
 
+    /// Opens a backup made by [`back_up`](Self::back_up), or one of its earlier
+    /// versions ([`backup_versions`](Self::backup_versions)), read-only: every
+    /// change fails with [`Error::ReadOnly`], and nothing on the disk changes.
+    pub fn open_backup(root: &Path, password: &[u8]) -> Result<Vault> {
+        let (config, master) =
+            VaultConfig::open_either(root, true, |c| c.open_with_password(password))?;
+        let keys = VaultKeys::derive(&master);
+        let vault = Self {
+            root: root.into(),
+            config,
+            master,
+            keys,
+            kdf_is_genuine: true,
+            name_index: Mutex::new(HashMap::new()),
+            in_use: Marker::none(),
+            read_only: true,
+        };
+        refuse_links(root, &vault.root_dir().storage)?;
+        Ok(vault)
+    }
+
+    /// The earlier versions kept in the backup `dest`, newest first.
+    pub fn backup_versions(dest: &Path) -> Vec<versions::BackupVersion> {
+        versions::backup_versions(dest)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn writable(&self) -> Result<()> {
+        if self.read_only {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The same vault, read-only, in another place: a backup of it.
+    fn twin(&self, root: &Path) -> Result<Vault> {
+        let master = self.master.duplicate();
+        let keys = VaultKeys::derive(&master);
+        let twin = Self {
+            root: root.into(),
+            config: self.config.clone(),
+            master,
+            keys,
+            kdf_is_genuine: true,
+            name_index: Mutex::new(HashMap::new()),
+            in_use: Marker::none(),
+            read_only: true,
+        };
+        refuse_links(root, &twin.root_dir().storage)?;
+        Ok(twin)
+    }
+
     pub fn unlock_with_recovery_key(root: &Path, recovery: &RecoveryKey) -> Result<Vault> {
         let (config, master) = VaultConfig::open_either(root, !rekey::is_pending(root), |c| {
             c.open_with_recovery_key(recovery)
@@ -225,6 +284,7 @@ impl Vault {
     /// Replaces the password. Only the password slot is rewritten; contents and
     /// the recovery key are unchanged.
     pub fn change_password(&mut self, new_password: &[u8]) -> Result<()> {
+        self.writable()?;
         let mut config = self.config.clone();
         config.kdf = self.kdf_for_new_password();
         config.replace_slot(password_slot(&self.master, new_password, &config.kdf)?);
@@ -264,6 +324,7 @@ impl Vault {
     /// Encrypts the file or folder `source` into the vault folder `dest`,
     /// keeping its name. Fails if that name already exists there.
     pub fn import(&self, source: &Path, dest: &str) -> Result<Stats> {
+        self.writable()?;
         let parent = self.resolve_dir(&split_path(dest)?, dest)?;
         let mut stats = Stats::default();
         self.import_entry(source, &parent, source_name(source)?, &mut stats)?;
@@ -274,6 +335,7 @@ impl Vault {
     /// of the same name. The new copy is written in full under a temporary
     /// name before the old one is removed, so a failure never loses the old copy.
     pub fn import_replacing(&self, source: &Path, dest: &str) -> Result<Stats> {
+        self.writable()?;
         let parent = self.resolve_dir(&split_path(dest)?, dest)?;
         let name = source_name(source)?;
         let existing = self.node(&parent, name)?;
@@ -307,6 +369,7 @@ impl Vault {
 
     /// Deletes a vault file, or a folder and everything in it.
     pub fn remove(&self, path: &str) -> Result<Stats> {
+        self.writable()?;
         let components = split_path(path)?;
         let (name, parents) = components
             .split_last()
@@ -330,6 +393,7 @@ impl Vault {
     /// `to` is replaced (as Windows' rename-and-replace does). Folders are never
     /// replaced. A file replaces a file in one step, so `to` always exists.
     pub fn rename_with(&self, from: &str, to: &str, replace: bool) -> Result<()> {
+        self.writable()?;
         let from_parts = split_path(from)?;
         let to_parts = split_path(to)?;
         let ((from_name, from_parents), (to_name, to_parents)) =
@@ -418,6 +482,7 @@ impl Vault {
 
     /// Creates an empty file and returns it open. Fails if the name exists.
     pub fn create_file(&self, path: &str) -> Result<VaultFile> {
+        self.writable()?;
         let (parent, name) = self.parent_and_name(path)?;
         names::validate_new_name(name)?;
         let node = self.node(&parent, name)?;
@@ -437,6 +502,7 @@ impl Vault {
 
     /// Creates an empty folder. Fails if the name exists.
     pub fn create_dir(&self, path: &str) -> Result<()> {
+        self.writable()?;
         let (parent, name) = self.parent_and_name(path)?;
         self.make_dir(&parent, name).map(|_| ())
     }
@@ -446,6 +512,9 @@ impl Vault {
         let (parent, name) = self.parent_and_name(path)?;
         let node = self.node(&parent, name)?;
         match node.kind()? {
+            Some(EntryKind::File) if self.read_only => {
+                VaultFile::open_read_only(&self.keys.content, &node.contents())
+            }
             Some(EntryKind::File) => VaultFile::open(
                 &self.keys.content,
                 &node.contents(),
@@ -464,6 +533,7 @@ impl Vault {
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> Result<()> {
+        self.writable()?;
         let target = match split_path(path)?.split_last() {
             None => self.root.clone(),
             Some((name, parents)) => {
@@ -536,6 +606,7 @@ impl Vault {
             kdf_is_genuine: true,
             name_index: Mutex::new(HashMap::new()),
             in_use: Marker::create(root, Use::Open).0,
+            read_only: false,
         }
     }
 

@@ -92,6 +92,31 @@ pub(crate) fn link_error(path: &Path) -> Error {
     Error::Corrupt(format!("{} is a link to somewhere else", path.display()))
 }
 
+/// Bytes this user can still write to the disk that holds `path`.
+#[cfg(windows)]
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` ends in NUL, `free` outlives the call, and the other
+    // results may be null.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn free_space(_path: &Path) -> Option<u64> {
+    None
+}
+
 /// True if `path` exists, without following symlinks.
 pub(crate) fn exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {

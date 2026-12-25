@@ -192,6 +192,53 @@ Click $care "Close"
 Wait-Until { (Texts $main) -contains "Backed up in the last 24 hours" } "backup age shown"
 & $shot -ProcessId $script:AppPid -Title "File Locker" -Out (Join-Path $S "16-main-backup.png") | Out-Null
 
+Step "restore an earlier version"
+$unlock = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "Unlock")
+$main.FindAll($TS::Descendants, $unlock)[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+$u = Get-Win "Unlock vault"
+Set-Text (Get-Edits $u)[0] $PW
+Click $u "Unlock"
+Wait-Until { (Texts $main) -match '^Unlocked as drive' } "unlocked to change a file"
+Set-Content "$(Drive $main)\important.txt" "overwritten by mistake" -Encoding ascii
+Start-Sleep -Milliseconds 500
+Open-Menu
+Click $main "Back up vault…"
+Wait-Until { $script:box = $main.FindFirst($TS::Children, $askName); $null -ne $script:box } "question to lock"
+[Native]::PostMessageW([IntPtr]$script:box.Current.NativeWindowHandle, 0x111, [IntPtr]6, [IntPtr]::Zero) | Out-Null  # IDYES
+$care = Get-Win "Back up vault"
+Set-Text (Get-Edits $care)[1] $PW
+Click $care "Back up"
+Wait-Until { (Texts $care) -match 'kept as an earlier version' } "earlier version kept" 60000
+Click $care "Close"
+$more2 = $main.FindAll($TS::Descendants, $more)
+$more2[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+Click $main "Restore from backup…"
+$restore = Get-Win "Restore from backup"
+Wait-Until { (Texts $restore) -match '^Replaced or deleted on ' } "earlier version listed"
+$e = Get-Edits $restore
+if ($e[0].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -ne $dest) { throw "backup folder not filled in" }
+Set-Text $e[1] "wrong password"
+$open = New-Object System.Windows.Automation.AndCondition(
+  (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "Open")),
+  (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+$restore.FindAll($TS::Descendants, $open)[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+Wait-Until { (Texts $restore) -match 'does not open this backup' } "wrong password refused"
+Set-Text $e[1] $PW
+$restore.FindAll($TS::Descendants, $open)[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+Wait-Until { (Texts $restore) -match '^Open, read-only, as drive [A-Z]:$' } "version opened" 30000
+$vdrive = (((Texts $restore) -match '^Open, read-only, as drive ')[0]) -replace 'Open, read-only, as drive ', ''
+& $shot -ProcessId $script:AppPid -Title "Restore from backup" -Out (Join-Path $S "16b-restore.png") | Out-Null
+if ((Get-Content "$vdrive\important.txt") -ne "back me up") { throw "the earlier version is not there" }
+$written = $true
+try { Set-Content "$vdrive\important.txt" "x" -ErrorAction Stop } catch { $written = $false }
+if ($written) { throw "an earlier version could be changed" }
+Click $restore "Close"
+Wait-Until { -not ((Texts $restore) -match '^Open, read-only') } "version closed"
+if (Test-Path "$vdrive\") { throw "the drive is still there" }
+Click $restore "Done"
+# Back to the main window, as a click with the mouse would do.
+$main.SetFocus(); Start-Sleep -Milliseconds 500
+
 Step "new recovery key"
 function Toggle($root, $name) { (Find-Named $root $name).GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle() }
 function Shown-Key($root) { (@((Texts $root) -match '^([0-9A-Z]{4}-){6}[0-9A-Z]{4}$') -join "-") }
@@ -254,7 +301,7 @@ Wait-Until { (Texts $u) -match 'password is not correct' } "old password refused
 Set-Text (Get-Edits $u)[0] $NEWPW
 Click $u "Unlock"
 Wait-Until { (Texts $main) -match '^Unlocked as drive' } "unlocked with the new password"
-if ((Get-Content "$(Drive $main)\important.txt") -ne "back me up") { throw "the file changed" }
+if ((Get-Content "$(Drive $main)\important.txt") -ne "overwritten by mistake") { throw "the file changed" }
 
 Step "Exit locks everything and ends the process"
 Click-Tray "Exit"

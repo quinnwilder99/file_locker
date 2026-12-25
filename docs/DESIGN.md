@@ -79,6 +79,8 @@ MyVault/
            contents.flk | dir.id       the file contents, or the subdirectory's ID
   journal/<id>.flj      undo data while a file is being changed; normally empty
   rekey.json            only once the keys were replaced (see Replacing keys); not secret
+  backup.json           only in a backup (see Backup)
+  versions/<date>/      only in a backup: earlier versions, each a sparse vault (see Earlier versions)
 ```
 
 An empty directory's storage folder may be missing (git and some sync tools drop empty folders);
@@ -163,8 +165,8 @@ The format is frozen by two kinds of test:
 ```
 crates/vault-core   library: vault format, keys, content and name encryption, random-access files
 crates/flk-mount    WinFsp file system over vault-core
-crates/flk          CLI: create, import [--replace], export, ls, rm, mv, check, backup, passwd, recover,
-                    new-recovery-key, replace-keys, mount
+crates/flk          CLI: create, import [--replace], export, ls, rm, mv, check, backup, versions, passwd,
+                    recover, new-recovery-key, replace-keys, mount (ls, export, mount take --backup)
 ```
 
 Build and test: `cargo test --workspace`. CLI help: `cargo run -p flk -- --help`.
@@ -325,10 +327,30 @@ a vault, marked by `backup.json`. Rules:
   `backup.json` could be a copy someone works in.
 - The vault must be locked, so that nothing changes meanwhile. The app sees to that; `flk` cannot
   tell whether another process has the vault open.
-- Interrupted backups stay usable and are completed by the next one. There is one version per place.
+- Interrupted backups stay usable and are completed by the next one.
 - After a password change, an existing backup opens with the old password until it is updated.
 - After the vault's keys were replaced, everything is copied next to the old files, then the backup's
   `vault.json` is switched, then the old files go. If the vault is damaged, the backup stays as it was.
+
+**Earlier versions** (`vault/versions.rs`). Before a backup overwrites or deletes a file, it moves it
+to `versions/<UTC date and time>/` under the same relative path, with copies of the `dir.id` and
+`name.flk` parts of the folders above it, and both `vault.json` copies. So each version is a sparse
+vault that opens with the same keys and shows only what that backup replaced; `version.json` records
+when and how much (`flk versions`). Rules:
+- Versions are deleted after 90 days (`KEEP_DAYS`), and oldest first when the backup drive would
+  otherwise lack room for the copy. The space needed is an estimate (changed and new files, plus a
+  margin), not a guarantee.
+- Each backup writes the vault's current `vault.json` into the versions made with the same keys, so
+  after a password change they open with the new password. Versions made before the keys were
+  replaced keep the old `vault.json` and need the old password until they expire; a key replacement
+  starts the backup afresh and makes no version of the old tree.
+- Restoring is read-only: `Vault::open_backup` opens a backup or version with `read_only` set, every
+  change returns `Error::ReadOnly`, files open without journal repair, and a damaged `vault.json` is
+  not repaired. The mounted drive is a read-only volume that also refuses opening for writing,
+  creating and deleting (`STATUS_MEDIA_WRITE_PROTECTED`). The app mounts it under the backup folder's
+  path, so *Lock all*, automatic locking and drive removal close it like a vault.
+- `flk` commands other than `ls`, `export` and `mount --backup` still open a backup as an ordinary
+  vault; that is how a backup is restored by copying it back.
 
 **Replacing keys** (`vault/rekey.rs`). `Vault::replace_recovery_key` rewraps the master key under a
 new recovery key: enough for a lost key, not for a leaked one, because an old `vault.json` with the
@@ -451,4 +473,5 @@ names its seed.
    packaged shell extension; the classic entry is under "Show more options").
 4. **Hardening:** crash-safe changes with a journal ✅ (2026-12-21); check and verified backups ✅
    (2026-12-21); replacing the master key and recovery key ✅ (2026-12-21); tests with damaged and hostile
-   vaults ✅ (2026-12-21); still to do: external review of the crypto design before any 1.0.
+   vaults ✅ (2026-12-21); earlier versions in backups and read-only restore ✅ (2026-12-24); still to
+   do: external review of the crypto design before any 1.0, and real power-cut and pulled-USB tests.

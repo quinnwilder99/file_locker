@@ -57,8 +57,14 @@ the same place copies only what changed. Files are checked before they go into t
 damaged file never replaces a good copy. Do not work inside a backup: the next one overwrites it.
 File Locker shows when each vault was last backed up, and reminds you after a month.
 
-A backup follows the vault, including files you deleted. For older versions, keep backups in two
-places and use them in turn.
+A backup follows the vault, but what it would overwrite or delete is not lost: each backup keeps
+those files as an *earlier version*, for 90 days (sooner if the backup drive runs out of space).
+
+**Get files back from a backup:** *•••*, then *Restore from backup…*. Choose the backup folder and
+enter the vault's password. The list shows the latest backup and each earlier version; *Open* shows
+it as a read-only drive, from which you copy what you need back into the vault. Nothing in the backup
+can be changed this way. It closes with *Close*, *Lock all*, or when the vault locks automatically.
+If you changed the password since, an older backup or version needs the password you had then.
 
 **Check a vault:** *•••*, then *Check vault…* reads every file and lists any that are damaged. Do it
 now and then, and after a crash or disk trouble.
@@ -122,8 +128,9 @@ WinFsp stays installed (other programs may use it) and can be removed separately
 ## Command line
 
 `flk.exe` (installed next to File Locker) does everything without a window: `create`,
-`import`, `export`, `ls`, `rm`, `mv`, `check`, `backup`, `passwd`,
-`recover`, `new-recovery-key`, `replace-keys` and `mount`. Run `flk --help`.
+`import`, `export`, `ls`, `rm`, `mv`, `check`, `backup`, `versions`, `passwd`,
+`recover`, `new-recovery-key`, `replace-keys` and `mount`. `ls`, `export` and `mount` with `--backup`
+open a backup or an earlier version read-only. Run `flk --help`.
 
 ## For developers
 

@@ -23,6 +23,7 @@ pub use error::{Error, Result};
 pub use keys::{KdfParams, RecoveryKey};
 pub use vault::care::{BackupReport, CheckReport, OnProgress, Problem, Progress};
 pub use vault::rekey::KeysReplaced;
+pub use vault::versions::{BackupVersion, KEEP_DAYS};
 pub use vault::{Entry, EntryKind, Stats, Vault};
 
 /// Fills `buf` from the operating system's CSPRNG.

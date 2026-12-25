@@ -54,6 +54,9 @@ enum Command {
         /// Vault file or folder to export.
         #[arg(long, default_value = "/")]
         from: String,
+        /// Open read-only, as for a backup or an earlier version of one.
+        #[arg(long)]
+        backup: bool,
     },
     /// List a vault folder.
     Ls {
@@ -62,6 +65,9 @@ enum Command {
         path: String,
         #[arg(short, long)]
         recursive: bool,
+        /// Open read-only, as for a backup or an earlier version of one.
+        #[arg(long)]
+        backup: bool,
     },
     /// Unlock the vault as a drive letter until Ctrl+C, then lock it.
     Mount {
@@ -72,6 +78,9 @@ enum Command {
         /// Open the drive in Explorer once it is mounted.
         #[arg(long)]
         open: bool,
+        /// Open read-only, as for a backup or an earlier version of one.
+        #[arg(long)]
+        backup: bool,
     },
     /// Delete a file, or a folder and everything in it, from the vault.
     Rm { vault: PathBuf, path: String },
@@ -89,6 +98,9 @@ enum Command {
         /// A new or empty folder, or an earlier backup of this vault.
         dest: PathBuf,
     },
+    /// List the earlier versions kept in a backup: files that later backups
+    /// replaced or removed. Open one with --backup, like `flk mount --backup`.
+    Versions { backup: PathBuf },
     /// Change the vault password.
     Passwd { vault: PathBuf },
     /// Open the vault with its recovery key and set a new password.
@@ -155,7 +167,26 @@ fn run(cli: Cli) -> Result<()> {
             report("Imported", &stats);
             Ok(())
         }
-        Command::Mount { vault, drive, open } => mount(&vault, drive, open, &input),
+        Command::Mount {
+            vault,
+            drive,
+            open,
+            backup,
+        } => mount(&vault, drive, open, backup, &input),
+        Command::Versions { backup } => {
+            let versions = Vault::backup_versions(&backup);
+            if versions.is_empty() {
+                println!("No earlier versions in {}.", backup.display());
+            }
+            for v in versions {
+                println!("{}  {} files, {} bytes", v.path.display(), v.files, v.bytes);
+            }
+            println!(
+                "Earlier versions are kept for {} days.",
+                vault_core::KEEP_DAYS
+            );
+            Ok(())
+        }
         Command::Rm { vault, path } => {
             let stats = unlock(&vault, &input)?
                 .remove(&path)
@@ -170,8 +201,13 @@ fn run(cli: Cli) -> Result<()> {
             println!("Moved {from} to {to}.");
             Ok(())
         }
-        Command::Export { vault, dest, from } => {
-            let vault = unlock(&vault, &input)?;
+        Command::Export {
+            vault,
+            dest,
+            from,
+            backup,
+        } => {
+            let vault = open(&vault, &input, backup)?;
             let stats = vault
                 .export(&from, &dest)
                 .with_context(|| format!("exporting to {}", dest.display()))?;
@@ -190,7 +226,8 @@ fn run(cli: Cli) -> Result<()> {
             vault,
             path,
             recursive,
-        } => print_tree(&unlock(&vault, &input)?, &path, recursive),
+            backup,
+        } => print_tree(&open(&vault, &input, backup)?, &path, recursive),
         Command::Check { vault } => {
             let check = unlock(&vault, &input)?.check_contents(&mut show_progress())?;
             eprintln!();
@@ -217,6 +254,14 @@ fn run(cli: Cli) -> Result<()> {
                 report.unchanged,
                 report.removed
             );
+            if report.versioned > 0 {
+                println!(
+                    "{} replaced or deleted files are kept as an earlier version for {} days: flk versions {}",
+                    report.versioned,
+                    vault_core::KEEP_DAYS,
+                    dest.display()
+                );
+            }
             if report.kept_old_keys {
                 println!("The backup still has the vault's old keys and files, because the vault is damaged.");
             }
@@ -306,15 +351,22 @@ fn show_recovery_key(recovery: &RecoveryKey, input: &SecretInput) -> Result<()> 
     Ok(())
 }
 
-fn mount(path: &Path, drive: Option<String>, open: bool, input: &SecretInput) -> Result<()> {
+fn mount(
+    path: &Path,
+    drive: Option<String>,
+    show: bool,
+    backup: bool,
+    input: &SecretInput,
+) -> Result<()> {
     let drive = match drive {
         Some(d) => format!("{}:", d.trim_end_matches([':', '\\', '/']).to_uppercase()),
         None => flk_mount::free_drive_letter().context("no free drive letter")?,
     };
-    let vault = unlock(path, input)?;
+    let vault = open(path, input, backup)?;
     let mounted = flk_mount::mount(vault, &drive)?;
-    println!("Unlocked at {drive}\\  Press Ctrl+C to lock.");
-    if open {
+    let how = if backup { " (read-only)" } else { "" };
+    println!("Unlocked at {drive}\\{how}  Press Ctrl+C to lock.");
+    if show {
         let _ = std::process::Command::new("explorer.exe")
             .arg(format!("{drive}\\"))
             .spawn();
@@ -328,6 +380,17 @@ fn mount(path: &Path, drive: Option<String>, open: bool, input: &SecretInput) ->
     mounted.unmount();
     println!("Locked.");
     Ok(())
+}
+
+/// Unlocks, or with `backup` opens read-only.
+fn open(path: &Path, input: &SecretInput, backup: bool) -> Result<Vault> {
+    if !backup {
+        return unlock(path, input);
+    }
+    let password = input.secret("Password: ")?;
+    eprintln!("Opening...");
+    Vault::open_backup(path, password.as_bytes())
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 fn unlock(path: &Path, input: &SecretInput) -> Result<Vault> {

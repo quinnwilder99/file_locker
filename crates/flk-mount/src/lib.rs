@@ -52,6 +52,7 @@ pub fn mount(vault: Vault, mount_point: &str) -> Result<MountedVault, MountError
     winfsp::winfsp_init().map_err(|_| MountError::WinFspMissing)?;
     let failed = |what: &str, e: &dyn fmt::Debug| MountError::Failed(format!("{what}: {e:?}"));
 
+    let read_only = vault.is_read_only();
     let label = vault
         .root()
         .file_name()
@@ -78,7 +79,9 @@ pub fn mount(vault: Vault, mount_point: &str) -> Result<MountedVault, MountError
         // Ask Windows to drop its cached view of a file as soon as the last
         // program closes it. Otherwise the cache can keep files "open" for a
         // while, which blocks a clean lock, and keeps plaintext in memory.
-        .flush_and_purge_on_cleanup(true);
+        .flush_and_purge_on_cleanup(true)
+        // A backup: Windows shows the drive as write-protected.
+        .read_only_volume(read_only);
 
     // Fine-grained guard: operations run concurrently; VaultFs locks internally.
     let mut host: FileSystemHost<fs::VaultFs, FineGuard> =
