@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vault-core", "crates/flk", "crates/flk-mount", "crates/flk-app"]
+members = ["crates/vault-core", "crates/flk", "crates/flk-mount", "crates/flk-app", "crates/power-test"]
 
 [workspace.package]
 version = "0.3.0"

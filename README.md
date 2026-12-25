@@ -147,6 +147,7 @@ crates/vault-core   vault format, keys, encryption (no Windows-specific code)
 crates/flk-mount    WinFsp file system over vault-core
 crates/flk          command-line tool
 crates/flk-app      FileLocker.exe: tray app and windows (Slint)
+crates/power-test   real power-cut and pulled-drive tests, done by hand (docs/POWER-TESTS.md)
 installer/          Inno Setup script
 scripts/            installer build, GUI end-to-end tests
 ```

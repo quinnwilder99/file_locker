@@ -165,6 +165,7 @@ The format is frozen by two kinds of test:
 ```
 crates/vault-core   library: vault format, keys, content and name encryption, random-access files
 crates/flk-mount    WinFsp file system over vault-core
+crates/power-test   flk-power-test: real power-cut and pulled-drive tests (not shipped)
 crates/flk          CLI: create, import [--replace], export, ls, rm, mv, check, backup, versions, passwd,
                     recover, test-recovery-key, new-recovery-key, replace-keys, mount
                     (ls, export, mount take --backup)
@@ -232,7 +233,11 @@ as damaged.
 interruption: killed (all operations up to a point), power cut (unflushed writes missing or torn at
 4 KiB), interrupted repairs, and operations failing as on a full disk. `cargo test --release -p
 vault-core --lib -- --ignored soak` runs many more cases. `cli_mount.rs` kills a real mounted
-`flk` in the middle of writes. Real power cuts and real full disks have not been tried.
+`flk` in the middle of writes. Real power cuts and pulled drives are tested by hand with
+`flk-power-test` (`crates/power-test`, not shipped): it changes files on a mounted vault and logs
+each change once it is flushed, then checks every logged change after the cut. See
+[POWER-TESTS.md](POWER-TESTS.md) for how, and for the results. `cargo test -p power-test` runs it
+with the drive's process killed instead. Real full disks have not been tried.
 
 Measured on the development machine (NVMe, release build, Defender on):
 
