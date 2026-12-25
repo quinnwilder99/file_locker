@@ -88,6 +88,7 @@ fn main() {
         return;
     }
     shell::start(app.clone());
+    app.set_on_notice(Box::new(shell::notify));
     if !flk_mount::winfsp_available() {
         system::message_box(
             0,
@@ -111,7 +112,11 @@ fn main() {
     if let Err(e) = slint::run_event_loop_until_quit() {
         log::error!("event loop: {e}");
     }
-    let _ = app.lock_all(true);
+    let _ = app.lock_all(true, false);
+    if app.backing_up() {
+        log::info!("waiting for automatic backups before exiting");
+        app.wait_for_backups();
+    }
     shell::stop();
     log::info!("exited");
 }

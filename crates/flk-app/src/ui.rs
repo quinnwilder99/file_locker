@@ -494,7 +494,7 @@ fn wire_restore(ui: &Rc<Ui>) {
                 .cloned();
             if let Some(folder) = folder {
                 // Read-only: nothing can be lost by closing it at once.
-                ui.app.lock(&folder, true);
+                ui.app.lock(&folder, true, false);
                 fill_restore(ui);
             }
         });
@@ -578,7 +578,13 @@ fn wire_main(ui: &Rc<Ui>) {
         with_ui(|ui| {
             if let Some(v) = vault_at(ui, i) {
                 status(ui, "", false);
-                actions::lock_in_background(ui.app.clone(), v.path, hwnd(ui.main.window()), || {});
+                actions::lock_in_background(
+                    ui.app.clone(),
+                    v.path,
+                    hwnd(ui.main.window()),
+                    true,
+                    || {},
+                );
             }
         });
     });
@@ -747,7 +753,7 @@ fn wire_unlock(ui: &Rc<Ui>) {
                         finish_unlock(ui, result);
                     } else if result.is_ok() {
                         // Cancelled at the very last moment: undo it.
-                        actions::lock_in_background(ui.app.clone(), path, 0, || {});
+                        actions::lock_in_background(ui.app.clone(), path, 0, false, || {});
                     }
                 });
             });
@@ -1180,6 +1186,7 @@ fn open_settings(ui: &Rc<Ui>) {
     });
     d.set_open_explorer(s.open_explorer);
     d.set_hotkey(s.hotkey);
+    d.set_auto_backup(s.auto_backup);
     d.set_start_with_windows(system::starts_with_windows());
     d.set_version(env!("CARGO_PKG_VERSION").into());
     d.set_winfsp(
@@ -1209,6 +1216,7 @@ fn wire_settings(ui: &Rc<Ui>) {
                 s.idle_minutes = idle;
                 s.open_explorer = d.get_open_explorer();
                 s.hotkey = hotkey;
+                s.auto_backup = d.get_auto_backup();
             });
             let startup = if d.get_start_with_windows() != system::starts_with_windows() {
                 system::set_start_with_windows(d.get_start_with_windows())
@@ -1487,7 +1495,8 @@ fn when_locked(
     let style = system::MB_YESNO | MB_ICONINFORMATION;
     if message_box(owner, "Lock the vault first", &text, style) == system::IDYES {
         let path = v.path.clone();
-        actions::lock_in_background(ui.app.clone(), v.path, owner, move || {
+        // Not backed up now: what comes next needs the vault.
+        actions::lock_in_background(ui.app.clone(), v.path, owner, false, move || {
             post(move |ui| then(ui, path));
         });
     }

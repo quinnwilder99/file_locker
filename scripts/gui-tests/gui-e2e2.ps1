@@ -239,6 +239,22 @@ Click $restore "Done"
 # Back to the main window, as a click with the mouse would do.
 $main.SetFocus(); Start-Sleep -Milliseconds 500
 
+Step "locking backs up automatically"
+$inBackup = @(Get-ChildItem "$dest\d" -Recurse -File).Count
+$main.FindAll($TS::Descendants, $unlock)[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+$u = Get-Win "Unlock vault"
+Set-Text (Get-Edits $u)[0] $PW
+Click $u "Unlock"
+Wait-Until { (Texts $main) -match '^Unlocked as drive' } "unlocked to add a file"
+Set-Content "$(Drive $main)\added later.txt" "back me up on locking" -Encoding ascii
+Start-Sleep -Milliseconds 500
+$lockName = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "Lock")
+$locks = $main.FindAll($TS::Descendants, $lockName)
+if ($locks.Count -ne 1) { throw "expected one Lock button, found $($locks.Count)" }
+$locks[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+Wait-Until { -not ((Texts $main) -match '^Unlocked as drive') } "locked"
+Wait-Until { -not ((Texts $main) -contains "Backing up…") -and @(Get-ChildItem "$dest\d" -Recurse -File).Count -gt $inBackup } "backed up on locking" 60000
+
 Step "new recovery key"
 function Toggle($root, $name) { (Find-Named $root $name).GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle() }
 function Shown-Key($root) { (@((Texts $root) -match '^([0-9A-Z]{4}-){6}[0-9A-Z]{4}$') -join "-") }

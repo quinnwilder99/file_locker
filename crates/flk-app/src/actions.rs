@@ -9,15 +9,18 @@ use crate::system::{apps_using, message_box, IDYES, MB_DEFBUTTON2, MB_ICONWARNIN
 
 /// [`lock_interactive`] on its own thread: waiting for open files to settle
 /// takes up to two seconds, which would freeze the caller's windows. Runs
-/// `then` if the vault ends up locked.
+/// `then` if the vault ends up locked. With `back_up`, the vault is then
+/// backed up if it is set up for automatic backups.
 pub fn lock_in_background(
     app: Arc<App>,
     path: PathBuf,
     owner: isize,
+    back_up: bool,
     then: impl FnOnce() + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        if app.while_busy(&path, || lock_interactive(&app, &path, owner)) == Some(true) {
+        let locked = app.while_busy(&path, || lock_interactive(&app, &path, owner, back_up));
+        if locked == Some(true) {
             then();
         }
     });
@@ -41,12 +44,12 @@ pub fn lock_all_in_background(app: Arc<App>, owner: isize, then: impl FnOnce() +
 
 /// Locks a vault. If files on it are open, says which (and which apps hold
 /// them) and asks first. Returns true if the vault ends up locked.
-fn lock_interactive(app: &App, path: &Path, owner: isize) -> bool {
-    match app.lock(path, false) {
+fn lock_interactive(app: &App, path: &Path, owner: isize, back_up: bool) -> bool {
+    match app.lock(path, false, back_up) {
         LockResult::Locked | LockResult::NotUnlocked => true,
         LockResult::FilesOpen(files) => {
             if confirm_open_files(&files, owner) {
-                app.lock(path, true);
+                app.lock(path, true, back_up);
                 true
             } else {
                 false
@@ -58,11 +61,11 @@ fn lock_interactive(app: &App, path: &Path, owner: isize) -> bool {
 /// Locks every vault, asking first if files are open. Returns true if all
 /// vaults end up locked.
 fn lock_all_interactive(app: &App, owner: isize) -> bool {
-    match app.lock_all(false) {
+    match app.lock_all(false, true) {
         Ok(_) => true,
         Err(files) => {
             if confirm_open_files(&files, owner) {
-                let _ = app.lock_all(true);
+                let _ = app.lock_all(true, true);
                 true
             } else {
                 false

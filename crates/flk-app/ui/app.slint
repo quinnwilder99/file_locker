@@ -1105,6 +1105,7 @@ export component SettingsDialog inherits Window {
     in-out property <int> idle-minutes: 15;
     in-out property <bool> open-explorer;
     in-out property <bool> hotkey;
+    in-out property <bool> auto-backup;
     in-out property <bool> start-with-windows;
     in property <string> version;
     in property <string> winfsp;
@@ -1167,6 +1168,24 @@ export component SettingsDialog inherits Window {
             Switch {
                 text: "With the shortcut Ctrl+Alt+L";
                 checked <=> root.hotkey;
+            }
+
+            Rectangle {
+                height: 6px;
+            }
+
+            Text {
+                text: "Backups";
+                font-weight: 600;
+            }
+
+            Switch {
+                text: "Back up a vault when it is locked";
+                checked <=> root.auto-backup;
+            }
+
+            Note {
+                text: "To the folder it was last backed up to, if that drive is connected. Not when the PC goes to sleep or shuts down.";
             }
 
             Rectangle {

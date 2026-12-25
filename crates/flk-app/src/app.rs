@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flk_mount::{MountError, MountedVault};
@@ -42,6 +43,9 @@ pub enum LockResult {
     FilesOpen(Vec<String>),
 }
 
+/// Tells the user something: title, text.
+pub type OnNotice = Box<dyn Fn(&str, &str) + Send + Sync>;
+
 struct Unlocked {
     mount: MountedVault,
     drive: String,
@@ -60,7 +64,15 @@ pub struct App {
     lock_epoch: AtomicU64,
     /// A "Move into vault" is running; idle auto-lock waits for it.
     moving: AtomicBool,
+    /// Automatic backups running, by vault key. Each removes itself when
+    /// done. Such a vault counts as busy. `None` while one is being started.
+    backing_up: Mutex<HashMap<String, Option<JoinHandle<()>>>>,
+    /// Raised to stop the automatic backups running now.
+    backup_epoch: AtomicU64,
     on_change: Box<dyn Fn() + Send + Sync>,
+    /// Tells the user something happened (a tray notification): title, text.
+    on_notice: Mutex<Option<OnNotice>>,
+    me: Weak<App>,
 }
 
 /// Case-insensitive key for a vault folder, as Windows compares paths.
@@ -81,15 +93,30 @@ pub fn overlaps(a: &Path, b: &Path) -> bool {
 impl App {
     pub fn new(data_dir: PathBuf, on_change: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
         let settings = Settings::load_from(&data_dir);
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             data_dir,
             settings: Mutex::new(settings),
             unlocked: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
             lock_epoch: AtomicU64::new(0),
             moving: AtomicBool::new(false),
+            backing_up: Mutex::new(HashMap::new()),
+            backup_epoch: AtomicU64::new(0),
             on_change,
+            on_notice: Mutex::new(None),
+            me: me.clone(),
         })
+    }
+
+    /// Where the results of work in the background are reported.
+    pub fn set_on_notice(&self, notice: OnNotice) {
+        *self.on_notice.lock().unwrap() = Some(notice);
+    }
+
+    fn notice(&self, title: &str, text: &str) {
+        if let Some(notice) = &*self.on_notice.lock().unwrap() {
+            notice(title, text);
+        }
     }
 
     fn changed(&self) {
@@ -116,6 +143,7 @@ impl App {
         let entries = self.settings.lock().unwrap().vaults.clone();
         let unlocked = self.unlocked.lock().unwrap();
         let busy = self.busy.lock().unwrap();
+        let backing_up = self.backing_up.lock().unwrap();
         entries
             .into_iter()
             .map(|e| {
@@ -125,8 +153,10 @@ impl App {
                     name: e.name,
                     unlocked: drive.is_some(),
                     drive: drive.unwrap_or_default(),
-                    busy: busy.contains(&k),
-                    backup: if e.backup_has_old_keys {
+                    busy: busy.contains(&k) || backing_up.contains_key(&k),
+                    backup: if backing_up.contains_key(&k) {
+                        "Backing up…".into()
+                    } else if e.backup_has_old_keys {
                         "The backup still has the old keys. Back up again".into()
                     } else {
                         backup_age(e.backed_up, now())
@@ -246,7 +276,9 @@ impl App {
         let k = key(path);
         let changed = {
             let mut set = self.busy.lock().unwrap();
-            if busy {
+            if busy && self.backing_up.lock().unwrap().contains_key(&k) {
+                false
+            } else if busy {
                 set.insert(k)
             } else {
                 set.remove(&k)
@@ -413,8 +445,10 @@ impl App {
         Ok(drive)
     }
 
-    /// Locks one vault. Without `force`, refuses while files are open.
-    pub fn lock(&self, path: &Path, force: bool) -> LockResult {
+    /// Locks one vault. Without `force`, refuses while files are open. With
+    /// `back_up`, then backs it up automatically if it is set up for that
+    /// (see [`Self::release`]).
+    pub fn lock(&self, path: &Path, force: bool, back_up: bool) -> LockResult {
         let k = key(path);
         if !force {
             let open =
@@ -431,7 +465,7 @@ impl App {
         }
         if let Some(u) = removed {
             log::info!("locked {}", u.root.display());
-            drop(u); // unmounts, then zeroizes the keys
+            self.release(vec![u], back_up);
         }
         self.changed();
         LockResult::Locked
@@ -455,8 +489,9 @@ impl App {
     }
 
     /// Locks every vault. Without `force`, locks nothing and returns the open
-    /// files if any. On success returns the names of the vaults locked.
-    pub fn lock_all(&self, force: bool) -> Result<Vec<String>, Vec<String>> {
+    /// files if any. On success returns the names of the vaults locked. With
+    /// `back_up`, then backs up those set up for it (see [`Self::release`]).
+    pub fn lock_all(&self, force: bool, back_up: bool) -> Result<Vec<String>, Vec<String>> {
         if !force {
             let open = self.settled_open_files(|unlocked| {
                 Some(
@@ -479,7 +514,7 @@ impl App {
             .map(|(_, u)| u)
             .collect();
         let names: Vec<String> = removed.iter().map(|u| u.name.clone()).collect();
-        drop(removed);
+        self.release(removed, back_up);
         if !names.is_empty() {
             log::info!("locked all: {names:?}");
             self.changed();
@@ -506,6 +541,127 @@ impl App {
             self.changed();
         }
         names
+    }
+
+    /// Drops vaults just taken off the list of unlocked ones, which removes
+    /// their drives. With `back_up`, a vault that has automatic backups on and
+    /// its last backup folder at hand (the backup drive is connected) is then
+    /// backed up there in the background, with the keys it was unlocked with:
+    /// no password is needed. The keys are zeroized when that is done. The
+    /// vault stays busy meanwhile, so it cannot be unlocked or changed.
+    fn release(&self, removed: Vec<Unlocked>, back_up: bool) {
+        for u in removed {
+            let dest = back_up.then(|| self.auto_backup_folder(&u.root)).flatten();
+            let Some(dest) = dest else {
+                drop(u); // unmounts, then zeroizes the keys
+                continue;
+            };
+            let k = key(&u.root);
+            // Busy before the drive goes, so that no unlock slips in between.
+            if self
+                .backing_up
+                .lock()
+                .unwrap()
+                .insert(k.clone(), None)
+                .is_some()
+            {
+                // Cannot happen: the vault was unlocked until now.
+                continue;
+            }
+            let Some(vault) = u.mount.unmount_keeping_vault() else {
+                self.backing_up.lock().unwrap().remove(&k);
+                continue;
+            };
+            let (root, name, me) = (u.root, u.name, self.me.clone());
+            let epoch = self.backup_epoch.load(Ordering::SeqCst);
+            // Held until the worker is listed, which it waits for to unlist itself.
+            let mut running = self.backing_up.lock().unwrap();
+            let worker = std::thread::spawn(move || {
+                if let Some(app) = me.upgrade() {
+                    app.auto_back_up(vault, &root, &name, &dest, epoch);
+                    app.backing_up.lock().unwrap().remove(&key(&root));
+                    app.changed();
+                }
+            });
+            running.insert(k, Some(worker));
+        }
+    }
+
+    /// Where `root` is backed up automatically, if it is now.
+    fn auto_backup_folder(&self, root: &Path) -> Option<PathBuf> {
+        if !self.settings().auto_backup {
+            return None;
+        }
+        let dest = self.entry(root)?.backup?;
+        // Not connected, or not (any more) a backup.
+        dest.join("backup.json").is_file().then_some(dest)
+    }
+
+    fn auto_back_up(&self, vault: Vault, root: &Path, name: &str, dest: &Path, epoch: u64) {
+        if vault.is_read_only() {
+            return;
+        }
+        let mut go = |_: &vault_core::Progress| self.backup_epoch.load(Ordering::SeqCst) == epoch;
+        let result = vault.back_up(dest, &mut go).map_err(backup_error);
+        drop(vault); // zeroizes the keys
+        let result = result.and_then(|report| {
+            log::info!(
+                "backed up {} to {} on locking: {report:?}",
+                root.display(),
+                dest.display()
+            );
+            self.record_backup(root, dest, &report)?;
+            Ok(report)
+        });
+        let place = dest.display();
+        match result {
+            Ok(r) if r.check.cancelled => {
+                log::info!("automatic backup of {} stopped", root.display());
+            }
+            Ok(r) if r.kept_old_keys || !r.check.problems.is_empty() => self.notice(
+                "Backup needs attention",
+                &format!(
+                    "“{name}” was backed up to {place}, but {} of its files are damaged and were not copied. Open File Locker and choose “Check vault” in the vault's ••• menu.",
+                    r.check.problems.len()
+                ),
+            ),
+            Ok(_) => self.notice("Backed up", &format!("“{name}” was backed up to {place}.")),
+            Err(e) => {
+                log::warn!("automatic backup of {} failed: {e}", root.display());
+                self.notice(
+                    "Backup failed",
+                    &format!("“{name}” was not backed up to {place}. {e}"),
+                );
+            }
+        }
+    }
+
+    /// Stops the automatic backups running now (the PC is going to sleep or
+    /// shutting down) and waits until they have. What they copied stays; the
+    /// next backup finishes the job.
+    pub fn stop_backups(&self) {
+        self.backup_epoch.fetch_add(1, Ordering::SeqCst);
+        self.wait_for_backups();
+    }
+
+    /// Waits until the automatic backups running now are done.
+    pub fn wait_for_backups(&self) {
+        // Each stays listed (so busy) until it is done.
+        let running: Vec<JoinHandle<()>> = self
+            .backing_up
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter_map(Option::take)
+            .collect();
+        for worker in running {
+            let _ = worker.join();
+        }
+    }
+
+    /// Whether an automatic backup is running.
+    pub fn backing_up(&self) -> bool {
+        !self.backing_up.lock().unwrap().is_empty()
     }
 
     /// Creates a vault folder `parent\name`, adds it to the list, and returns
@@ -598,33 +754,33 @@ impl App {
         on_progress: OnProgress,
     ) -> Result<BackupReport, String> {
         let report = self.with_locked_vault(path, password, |vault| {
-            vault.back_up(dest, on_progress).map_err(|e| match e {
-                Error::AlreadyExists(folder) => format!(
-                    "“{folder}” already exists and is not a backup made by File Locker. Choose another place."
-                ),
-                Error::NotAllowed(what) => format!("File Locker cannot {what}. Choose another place."),
-                Error::Io(e) => format!("The backup did not finish: {e}. Run it again to complete it."),
-                other => friendly(&other),
-            })
+            vault.back_up(dest, on_progress).map_err(backup_error)
         })?;
         log::info!(
             "backed up {} to {}: {report:?}",
             path.display(),
             dest.display()
         );
-        if !report.check.cancelled && !report.kept_old_keys {
-            write_marker(dest);
-            let k = key(path);
-            self.update_settings(|s| {
-                if let Some(e) = s.vaults.iter_mut().find(|e| key(&e.path) == k) {
-                    e.backup = Some(dest.to_path_buf());
-                    e.backed_up = Some(now());
-                    e.backup_has_old_keys = false;
-                }
-            })?;
-            self.changed();
-        }
+        self.record_backup(path, dest, &report)?;
         Ok(report)
+    }
+
+    /// Remembers a finished backup of `path` in `dest`.
+    fn record_backup(&self, path: &Path, dest: &Path, report: &BackupReport) -> Result<(), String> {
+        if report.check.cancelled || report.kept_old_keys {
+            return Ok(());
+        }
+        write_marker(dest);
+        let k = key(path);
+        self.update_settings(|s| {
+            if let Some(e) = s.vaults.iter_mut().find(|e| key(&e.path) == k) {
+                e.backup = Some(dest.to_path_buf());
+                e.backed_up = Some(now());
+                e.backup_has_old_keys = false;
+            }
+        })?;
+        self.changed();
+        Ok(())
     }
 
     /// Makes a new recovery key for a locked vault. The old one stops working.
@@ -772,6 +928,17 @@ pub const WINFSP_MISSING: &str =
 
 const DAY: u64 = 24 * 60 * 60;
 
+fn backup_error(e: Error) -> String {
+    match e {
+        Error::AlreadyExists(folder) => format!(
+            "“{folder}” already exists and is not a backup made by File Locker. Choose another place."
+        ),
+        Error::NotAllowed(what) => format!("File Locker cannot {what}. Choose another place."),
+        Error::Io(e) => format!("The backup did not finish: {e}. Run it again to complete it."),
+        other => friendly(&other),
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -910,7 +1077,7 @@ mod tests {
         let go = AtomicBool::new(false);
         app.unlock(&root, b"password", &go).unwrap();
         assert!(!app.keys_in_doubt(&root));
-        app.lock_all(true).unwrap();
+        app.lock_all(true, false).unwrap();
         assert!(!app.keys_in_doubt(&root));
 
         let config = root.join("vault.json");
@@ -925,7 +1092,7 @@ mod tests {
         .unwrap();
         app.unlock(&root, b"password", &go).unwrap();
         assert!(app.keys_in_doubt(&root));
-        app.lock_all(true).unwrap();
+        app.lock_all(true, false).unwrap();
     }
 
     #[test]
@@ -954,7 +1121,7 @@ mod tests {
         assert_eq!(app.vaults().len(), 1);
         assert!(!app.vaults()[0].unlocked);
         assert!(app.any_unlocked());
-        let locked = app.lock_all(false).unwrap();
+        let locked = app.lock_all(false, false).unwrap();
         assert_eq!(locked, ["v (backup)"]);
         assert_eq!(app.drive(&folder), None);
     }
@@ -1026,7 +1193,7 @@ mod tests {
         let epoch = app.lock_epoch();
         let (root, vault, _) = app.create_vault(tmp.path(), "V", b"some password").unwrap();
         // Windows gets locked while the vault is on its way to being mounted.
-        app.lock_all(true).unwrap();
+        app.lock_all(true, false).unwrap();
         assert_eq!(
             app.mount_vault(&root, vault, epoch),
             Err(LOCKED_MEANWHILE.into())
@@ -1177,5 +1344,141 @@ mod tests {
         assert_eq!(root, PathBuf::from("C:\\V"));
         assert_eq!(App::vault_root(Path::new("C:\\V")), PathBuf::from("C:\\V"));
         assert_eq!(key(Path::new("C:\\Vault\\")), key(Path::new("c:\\VAULT")));
+    }
+
+    const FAST: KdfParams = KdfParams {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    };
+
+    /// An app with one vault, backed up once to `b`, and what it was told.
+    fn backed_up_vault(dir: &Path) -> (Arc<App>, PathBuf, PathBuf, Arc<Mutex<Vec<String>>>) {
+        let app = app(dir);
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let heard = notices.clone();
+        app.set_on_notice(Box::new(move |title, text| {
+            heard.lock().unwrap().push(format!("{title}: {text}"));
+        }));
+        let (root, folder) = (dir.join("v"), dir.join("b"));
+        drop(Vault::create(&root, b"password", FAST).unwrap());
+        app.add_vault(&root).unwrap();
+        app.back_up(&root, b"password", &folder, &mut |_| true)
+            .unwrap();
+        (app, root, folder, notices)
+    }
+
+    #[test]
+    fn locking_backs_the_vault_up_to_its_backup_folder() {
+        if !flk_mount::winfsp_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, root, folder, notices) = backed_up_vault(tmp.path());
+        app.update_settings(|s| s.vaults[0].backed_up = Some(1))
+            .unwrap();
+        let go = AtomicBool::new(false);
+        let drive = app.unlock(&root, b"password", &go).unwrap();
+        fs::write(format!("{drive}\\new.txt"), b"written while unlocked").unwrap();
+        assert_eq!(app.lock(&root, false, true), LockResult::Locked);
+        assert_eq!(app.drive(&root), None);
+        app.wait_for_backups();
+        assert!(!app.backing_up());
+        assert!(!app.vaults()[0].busy);
+        assert!(app.entry(&root).unwrap().backed_up > Some(1));
+        let heard = notices.lock().unwrap().clone();
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(
+            heard[0].starts_with("Backed up: “v” was backed up to"),
+            "{heard:?}"
+        );
+
+        // The backup has the new file, and opens with the password alone.
+        let drive = app.open_backup(&root, &folder, b"password").unwrap();
+        let copy = fs::read(format!("{drive}\\new.txt")).unwrap();
+        assert_eq!(copy, b"written while unlocked");
+        app.lock_all(true, false).unwrap();
+        // The vault opens again afterwards: its keys were let go.
+        app.unlock(&root, b"password", &go).unwrap();
+        app.lock_all(true, false).unwrap();
+    }
+
+    #[test]
+    fn no_automatic_backup_when_off_without_the_drive_or_on_sleep() {
+        if !flk_mount::winfsp_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, root, folder, notices) = backed_up_vault(tmp.path());
+        let go = AtomicBool::new(false);
+        let cycle = |back_up: bool| {
+            app.update_settings(|s| s.vaults[0].backed_up = Some(1))
+                .unwrap();
+            app.unlock(&root, b"password", &go).unwrap();
+            app.lock_all(true, back_up).unwrap();
+            app.wait_for_backups();
+            app.entry(&root).unwrap().backed_up
+        };
+        // Locking for sleep, shutdown or quitting.
+        assert_eq!(cycle(false), Some(1));
+        // Turned off.
+        app.update_settings(|s| s.auto_backup = false).unwrap();
+        assert_eq!(cycle(true), Some(1));
+        app.update_settings(|s| s.auto_backup = true).unwrap();
+        // The backup drive is not connected.
+        let away = tmp.path().join("away");
+        fs::rename(&folder, &away).unwrap();
+        assert_eq!(cycle(true), Some(1));
+        assert!(!folder.exists(), "nothing was created in its place");
+        // The folder is no longer a backup.
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(cycle(true), Some(1));
+        fs::remove_dir(&folder).unwrap();
+        fs::rename(&away, &folder).unwrap();
+        assert!(cycle(true) > Some(1));
+        assert_eq!(notices.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_vault_being_backed_up_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let root = tmp.path().join("v");
+        drop(Vault::create(&root, b"password", FAST).unwrap());
+        app.add_vault(&root).unwrap();
+        app.backing_up.lock().unwrap().insert(key(&root), None);
+        assert!(app.vaults()[0].busy);
+        assert_eq!(app.vaults()[0].backup, "Backing up…");
+        let go = AtomicBool::new(false);
+        let refused = app.unlock(&root, b"password", &go).unwrap_err();
+        assert!(refused.contains("still working"), "{refused}");
+        assert_eq!(app.while_busy(&root, || ()), None);
+        app.backing_up.lock().unwrap().remove(&key(&root));
+        assert_eq!(app.while_busy(&root, || ()), Some(()));
+    }
+
+    #[test]
+    fn a_stopped_automatic_backup_is_not_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, root, folder, notices) = backed_up_vault(tmp.path());
+        app.update_settings(|s| s.vaults[0].backed_up = Some(1))
+            .unwrap();
+        let vault = Vault::unlock(&root, b"password").unwrap();
+        vault
+            .create_file("/a.txt")
+            .unwrap()
+            .write_at(0, b"a")
+            .unwrap();
+        // Started before stop_backups was called.
+        let epoch = app.backup_epoch.load(Ordering::SeqCst);
+        app.stop_backups();
+        app.auto_back_up(vault, &root, "v", &folder, epoch);
+        assert_eq!(app.entry(&root).unwrap().backed_up, Some(1));
+        assert!(notices.lock().unwrap().is_empty());
+        // Not stopped: counted.
+        let vault = Vault::unlock(&root, b"password").unwrap();
+        let epoch = app.backup_epoch.load(Ordering::SeqCst);
+        app.auto_back_up(vault, &root, "v", &folder, epoch);
+        assert!(app.entry(&root).unwrap().backed_up > Some(1));
     }
 }

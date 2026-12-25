@@ -23,6 +23,9 @@ pub struct Settings {
     pub open_explorer: bool,
     /// Ctrl+Alt+L locks every vault.
     pub hotkey: bool,
+    /// A vault is backed up when it is locked, to the folder it was last
+    /// backed up to, if that is at hand.
+    pub auto_backup: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +37,7 @@ impl Default for Settings {
             idle_minutes: 0,
             open_explorer: true,
             hotkey: true,
+            auto_backup: true,
         }
     }
 }

@@ -283,20 +283,25 @@ unsafe extern "system" fn window_proc(
         }
         WM_WTSSESSION_CHANGE => {
             if wparam == WTS_SESSION_LOCK && app().settings().lock_on_windows_lock {
-                auto_lock("Windows was locked");
+                auto_lock("Windows was locked", true);
             }
             0
         }
         WM_POWERBROADCAST => {
-            if wparam == PBT_APMSUSPEND && app().settings().lock_on_sleep {
-                auto_lock("the PC went to sleep");
+            if wparam == PBT_APMSUSPEND {
+                // Keys stay out of memory while the PC sleeps: no backup now.
+                if app().settings().lock_on_sleep {
+                    auto_lock("the PC went to sleep", false);
+                }
+                app().stop_backups();
             }
             1
         }
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
             if wparam != 0 {
-                let _ = app().lock_all(true);
+                let _ = app().lock_all(true, false);
+                app().stop_backups();
             }
             0
         }
@@ -313,7 +318,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_HOTKEY => {
             if wparam as i32 == HOTKEY_ID {
-                auto_lock("you pressed Ctrl+Alt+L");
+                auto_lock("you pressed Ctrl+Alt+L", true);
             }
             0
         }
@@ -321,9 +326,10 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-/// Locks everything now (open files or not) and says why.
-fn auto_lock(reason: &str) {
-    if let Ok(names) = app().lock_all(true) {
+/// Locks everything now (open files or not) and says why. With `back_up`,
+/// vaults set up for automatic backups are then backed up.
+fn auto_lock(reason: &str, back_up: bool) {
+    if let Ok(names) = app().lock_all(true, back_up) {
         if !names.is_empty() {
             notify(
                 "Vaults locked",
@@ -364,7 +370,7 @@ fn check_idle() {
         GetTickCount().wrapping_sub(info.dwTime)
     };
     if u64::from(idle_ms) >= u64::from(minutes) * 60_000 {
-        auto_lock(&format!("the PC was idle for {minutes} minutes"));
+        auto_lock(&format!("the PC was idle for {minutes} minutes"), true);
     }
 }
 
@@ -550,6 +556,7 @@ fn run_command(hwnd: HWND, command: u32, vaults: &[crate::app::VaultView]) {
                         app().clone(),
                         vault.path.clone(),
                         hwnd as isize,
+                        true,
                         || {},
                     );
                 }

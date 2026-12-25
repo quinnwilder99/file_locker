@@ -74,7 +74,8 @@ fn to_nt(e: Error) -> FspError {
 }
 
 pub(crate) struct VaultFs {
-    vault: Vault,
+    /// Shared with [`crate::MountedVault`], which can take it back on unmount.
+    vault: Arc<Vault>,
     label: String,
     security: Vec<u8>,
     /// Every file or folder with open handles, by case-folded path. Handles
@@ -124,7 +125,7 @@ impl VaultFs {
         self.open.clone()
     }
 
-    pub(crate) fn new(vault: Vault, label: String) -> io::Result<Self> {
+    pub(crate) fn new(vault: Arc<Vault>, label: String) -> io::Result<Self> {
         Ok(Self {
             vault,
             label,

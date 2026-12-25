@@ -345,6 +345,20 @@ a vault, marked by `backup.json`. Rules:
 - After the vault's keys were replaced, everything is copied next to the old files, then the backup's
   `vault.json` is switched, then the old files go. If the vault is damaged, the backup stays as it was.
 
+**Automatic backups** (`App::release`). When the app locks a vault whose last backup folder still
+holds `backup.json` (the drive is connected), it backs the vault up there without the password:
+`MountedVault::unmount_keeping_vault` removes the drive but hands back the open `Vault`, whose keys
+are dropped (zeroized) when the backup ends. Meanwhile the vault counts as busy, so it cannot be
+unlocked or changed. Rules:
+- Only locks the user asked for or that happen while the PC stays on: the Lock buttons, Lock all,
+  the hotkey, Windows lock, idle, and Exit (which waits for it). Not sleep, sign-out or shutdown,
+  where the keys must leave memory at once; those also stop a backup under way (`stop_backups`).
+  Not a drive removal, nor the lock that comes before Check, Back up or Replace keys.
+- Never a new place: only the folder of the last backup made by hand, so nothing is written to a
+  drive the user did not choose. Read-only (restore) mounts are never backed up.
+- The trade-off: the keys stay in memory for the length of the backup, with no drive mounted. The
+  setting `auto_backup` (on by default) turns it off.
+
 **Earlier versions** (`vault/versions.rs`). Before a backup overwrites or deletes a file, it moves it
 to `versions/<UTC date and time>/` under the same relative path, with copies of the `dir.id` and
 `name.flk` parts of the folders above it, and both `vault.json` copies. So each version is a sparse
@@ -413,8 +427,8 @@ tests run next to the user's File Locker without touching it.
 GUI end-to-end tests (`scripts\gui-tests`) drive the real app through UI Automation: create a
 vault through the wizard, unlock / wrong password / lock, the open-files warning, hand-over from
 a second launch, settings and About, auto-lock on Windows lock, sleep, hotkey and folder removal,
-Move into vault (unlocking on the way), the tray menu, check, back up, replacing keys, Enter and
-Esc, and Exit.
+Move into vault (unlocking on the way), the tray menu, check, back up, the automatic backup on
+locking, replacing keys, Enter and Esc, and Exit.
 
 ### Damaged and hostile vaults
 

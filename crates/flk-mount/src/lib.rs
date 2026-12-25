@@ -7,7 +7,7 @@ mod fs;
 mod win;
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use vault_core::Vault;
 use winfsp::host::{FileSystemHost, FineGuard, VolumeParams};
@@ -20,9 +20,11 @@ const LETTERS_TRIED: usize = 5;
 /// A mounted vault. Dropping it (or calling [`unmount`](Self::unmount))
 /// removes the drive, then drops the vault, which zeroizes its keys.
 pub struct MountedVault {
-    host: FileSystemHost<fs::VaultFs>,
+    /// `None` only while being dropped.
+    host: Option<FileSystemHost<fs::VaultFs>>,
     mount_point: String,
     open: fs::OpenTable,
+    vault: Arc<Vault>,
 }
 
 #[derive(Debug)]
@@ -104,7 +106,9 @@ fn mount_with(
         .and_then(|n| n.to_str())
         .unwrap_or("Vault")
         .to_string();
-    let context = fs::VaultFs::new(vault, label).map_err(|e| failed("security setup", &e))?;
+    let vault = Arc::new(vault);
+    let context =
+        fs::VaultFs::new(vault.clone(), label).map_err(|e| failed("security setup", &e))?;
     let open = context.open_table();
 
     let mut params = VolumeParams::new();
@@ -153,9 +157,10 @@ fn mount_with(
         return Err(failed("start", &e));
     }
     Ok(MountedVault {
-        host,
+        host: Some(host),
         mount_point,
         open,
+        vault,
     })
 }
 
@@ -175,11 +180,23 @@ impl MountedVault {
 
     /// Removes the drive and locks the vault.
     pub fn unmount(self) {}
+
+    /// Removes the drive but keeps the vault open, for work that must happen
+    /// right after locking (an automatic backup) without asking for the
+    /// password again. Its keys are zeroized when the returned vault is dropped.
+    pub fn unmount_keeping_vault(self) -> Option<Vault> {
+        let vault = self.vault.clone();
+        drop(self);
+        // The file system is gone, and with it the only other reference.
+        Arc::into_inner(vault)
+    }
 }
 
 impl Drop for MountedVault {
     fn drop(&mut self) {
-        self.host.stop();
-        self.host.unmount();
+        if let Some(mut host) = self.host.take() {
+            host.stop();
+            host.unmount();
+        }
     }
 }

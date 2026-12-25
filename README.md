@@ -62,6 +62,14 @@ the same place copies only what changed. Files are checked before they go into t
 damaged file never replaces a good copy. Do not work inside a backup: the next one overwrites it.
 File Locker shows when each vault was last backed up, and reminds you after a month.
 
+**Automatic backups:** after the first backup, File Locker backs a vault up again each time you lock
+it, to the same folder, whenever that drive is connected: no password is asked, because the vault was
+just open. A notification says when it is done or if it failed. While it runs the vault shows
+*Backing up…* and cannot be unlocked. This also happens when the vault locks because Windows was
+locked or the PC was idle, but not when the PC goes to sleep or shuts down: then the keys must leave
+memory at once, and a backup under way stops (the next one completes it). *Exit* waits for a backup
+under way. Turn it off in Settings.
+
 A backup follows the vault, but what it would overwrite or delete is not lost: each backup keeps
 those files as an *earlier version*, for 90 days (sooner if the backup drive runs out of space).
 
