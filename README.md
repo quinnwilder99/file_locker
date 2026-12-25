@@ -50,6 +50,11 @@ Files that change during the move are kept.
 **Forgot your password?** Choose *Unlock*, then *Forgot password?*, enter your recovery key
 and a new password.
 
+**Test your recovery key:** *•••*, then *Test recovery key…*, and type it in from where you keep it.
+This tells you whether it opens the vault, without changing anything, so a lost or mistyped key is
+found while you still know your password. Do it after creating a vault or getting a new key, and
+now and then. The window shows when the key last worked.
+
 **Back up a vault:** *•••* next to the vault, then *Back up vault…*, and choose a place on another
 drive. The backup is encrypted like the vault and is itself a vault: to restore, copy its folder
 back and add it with *Add existing…*, or unlock it and copy out what you need. Backing up again to
@@ -129,7 +134,7 @@ WinFsp stays installed (other programs may use it) and can be removed separately
 
 `flk.exe` (installed next to File Locker) does everything without a window: `create`,
 `import`, `export`, `ls`, `rm`, `mv`, `check`, `backup`, `versions`, `passwd`,
-`recover`, `new-recovery-key`, `replace-keys` and `mount`. `ls`, `export` and `mount` with `--backup`
+`recover`, `test-recovery-key`, `new-recovery-key`, `replace-keys` and `mount`. `ls`, `export` and `mount` with `--backup`
 open a backup or an earlier version read-only. Run `flk --help`.
 
 ## For developers

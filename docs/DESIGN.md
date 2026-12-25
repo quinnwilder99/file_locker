@@ -166,7 +166,8 @@ The format is frozen by two kinds of test:
 crates/vault-core   library: vault format, keys, content and name encryption, random-access files
 crates/flk-mount    WinFsp file system over vault-core
 crates/flk          CLI: create, import [--replace], export, ls, rm, mv, check, backup, versions, passwd,
-                    recover, new-recovery-key, replace-keys, mount (ls, export, mount take --backup)
+                    recover, test-recovery-key, new-recovery-key, replace-keys, mount
+                    (ls, export, mount take --backup)
 ```
 
 Build and test: `cargo test --workspace`. CLI help: `cargo run -p flk -- --help`.
@@ -352,6 +353,12 @@ when and how much (`flk versions`). Rules:
 - `flk` commands other than `ls`, `export` and `mount --backup` still open a backup as an ordinary
   vault; that is how a backup is restored by copying it back.
 
+**Testing the recovery key** (`Vault::check_recovery_key`, `flk test-recovery-key`, *Test recovery
+key…* in the app) unwraps the master key from the recovery slot of `vault.json`, or of its spare copy,
+exactly as unlocking with it would, and then drops it: nothing is unlocked, repaired or written. A key
+whose checksum fails is reported as a typo. The app remembers when the key last worked (by a test or
+a password reset) in its settings, and forgets it when the recovery key is replaced.
+
 **Replacing keys** (`vault/rekey.rs`). `Vault::replace_recovery_key` rewraps the master key under a
 new recovery key: enough for a lost key, not for a leaked one, because an old `vault.json` with the
 old recovery key still gives the master key. `Vault::replace_keys` is for leaks. An old copy also
@@ -473,5 +480,6 @@ names its seed.
    packaged shell extension; the classic entry is under "Show more options").
 4. **Hardening:** crash-safe changes with a journal ✅ (2026-12-21); check and verified backups ✅
    (2026-12-21); replacing the master key and recovery key ✅ (2026-12-21); tests with damaged and hostile
-   vaults ✅ (2026-12-21); earlier versions in backups and read-only restore ✅ (2026-12-24); still to
+   vaults ✅ (2026-12-21); earlier versions in backups and read-only restore ✅ (2026-12-24); testing the recovery key ✅
+   (2026-12-24); still to
    do: external review of the crypto design before any 1.0, and real power-cut and pulled-USB tests.

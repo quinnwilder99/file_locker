@@ -281,6 +281,17 @@ impl Vault {
         Ok(vault)
     }
 
+    /// Checks that `recovery` opens the vault in `root`, as
+    /// [`unlock_with_recovery_key`](Self::unlock_with_recovery_key) would, without
+    /// unlocking it or changing anything on the disk. Fails with
+    /// [`Error::WrongRecoveryKey`] for a key of another vault, or one replaced since.
+    pub fn check_recovery_key(root: &Path, recovery: &RecoveryKey) -> Result<()> {
+        VaultConfig::open_either(root, !rekey::is_pending(root), |c| {
+            c.open_with_recovery_key(recovery)
+        })
+        .map(|_| ())
+    }
+
     /// Replaces the password. Only the password slot is rewritten; contents and
     /// the recovery key are unchanged.
     pub fn change_password(&mut self, new_password: &[u8]) -> Result<()> {

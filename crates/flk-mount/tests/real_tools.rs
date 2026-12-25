@@ -70,8 +70,7 @@ fn real_tools_work_on_a_mounted_vault() {
     let tmp = tempfile::tempdir().unwrap();
     let vault_dir = tmp.path().join("vault");
     let (vault, _) = Vault::create(&vault_dir, b"pw", TEST_KDF).unwrap();
-    let letter = flk_mount::free_drive_letter().expect("a free drive letter");
-    let mounted = match flk_mount::mount(vault, &letter) {
+    let mounted = match flk_mount::mount_on_free_letter(vault, None) {
         Ok(m) => m,
         Err(flk_mount::MountError::WinFspMissing) => {
             eprintln!("skipping: WinFsp is not installed");
@@ -79,6 +78,7 @@ fn real_tools_work_on_a_mounted_vault() {
         }
         Err(e) => panic!("{e}"),
     };
+    let letter = mounted.mount_point().to_string();
     let drive = PathBuf::from(format!("{letter}\\"));
     // This repository's own source tree: a realistic mix of files and folders.
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

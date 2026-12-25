@@ -267,6 +267,7 @@ component VaultCard inherits Rectangle {
     callback check;
     callback back-up;
     callback restore;
+    callback test-key;
     callback remove;
     border-radius: 8px;
     background: Theme.card;
@@ -399,6 +400,13 @@ component VaultCard inherits Rectangle {
                 }
 
                 Button {
+                    text: "Test recovery key…";
+                    clicked => {
+                        root.test-key();
+                    }
+                }
+
+                Button {
                     text: "Replace keys…";
                     clicked => {
                         root.replace-keys();
@@ -436,6 +444,7 @@ export component MainWindow inherits Window {
     callback check(int);
     callback back-up(int);
     callback restore(int);
+    callback test-key(int);
     callback remove(int);
     callback create;
     callback add-existing;
@@ -531,6 +540,9 @@ export component MainWindow inherits Window {
                     }
                     restore => {
                         root.restore(index);
+                    }
+                    test-key => {
+                        root.test-key(index);
                     }
                     remove => {
                         root.remove(index);
@@ -1896,5 +1908,93 @@ export component KeysDialog inherits Window {
 
     function focus-new() {
         new-edit.focus();
+    }
+}
+
+// Checks that a saved recovery key opens the vault. Nothing in the vault changes.
+export component TestKeyDialog inherits Window {
+    title: "Test recovery key";
+    icon: @image-url("../assets/app.png");
+    width: 480px;
+    in property <string> vault-name;
+    in-out property <string> key;
+    // When the key last worked, or that it was not tested yet.
+    in property <string> tested;
+    in property <string> message;
+    in property <bool> message-is-error;
+    in property <bool> busy;
+    callback test(string);
+    callback dismiss;
+    public function focus-first() {
+        key-edit.focus();
+    }
+    function submit() {
+        if !root.busy {
+            root.test(root.key);
+        }
+    }
+    keys := DialogKeys {
+        escape => {
+            root.dismiss();
+        }
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+            Title {
+                title: "Test the recovery key of “" + root.vault-name + "”";
+                subtitle: "Type it in from where you keep it. Nothing in the vault changes.";
+            }
+
+            Label {
+                text: "Recovery key";
+            }
+
+            key-edit := LineEdit {
+                accepted => {
+                    root.submit();
+                }
+                text <=> root.key;
+                placeholder-text: "XXXX-XXXX-XXXX-…";
+                font-family: "Consolas";
+                enabled: !root.busy;
+            }
+
+            Note {
+                text: root.tested;
+            }
+
+            if root.message != "": Text {
+                text: root.message;
+                wrap: word-wrap;
+                color: root.message-is-error ? Theme.error : Theme.success;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.busy: VerticalLayout {
+                    alignment: center;
+                    Spinner {
+                        width: 22px;
+                        height: 22px;
+                        indeterminate: true;
+                    }
+                }
+                Button {
+                    text: "Close";
+                    clicked => {
+                        root.dismiss();
+                    }
+                }
+
+                Button {
+                    text: "Test";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.submit();
+                    }
+                }
+            }
+        }
     }
 }

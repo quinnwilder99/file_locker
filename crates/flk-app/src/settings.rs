@@ -54,6 +54,10 @@ pub struct VaultEntry {
     /// The vault's keys were replaced since then.
     #[serde(default)]
     pub backup_has_old_keys: bool,
+    /// When the user last showed that they have the recovery key, in seconds
+    /// since 1970: by testing it or resetting the password with it.
+    #[serde(default)]
+    pub recovery_tested: Option<u64>,
 }
 
 /// Where settings live. `FILE_LOCKER_DATA_DIR` overrides it (tests, portable use).
@@ -154,6 +158,7 @@ mod tests {
                 backup: Some("E:\\Work backup".into()),
                 backed_up: Some(1_800_000_000),
                 backup_has_old_keys: true,
+                recovery_tested: Some(1_800_000_100),
             }],
             ..Settings::default()
         };

@@ -11,7 +11,10 @@ use std::fmt;
 use vault_core::Vault;
 use winfsp::host::{FileSystemHost, FineGuard, VolumeParams};
 
-pub use win::free_drive_letter;
+pub use win::{free_drive_letter, free_drive_letters};
+
+/// How many letters [`mount_on_free_letter`] tries.
+const LETTERS_TRIED: usize = 5;
 
 /// A mounted vault. Dropping it (or calling [`unmount`](Self::unmount))
 /// removes the drive, then drops the vault, which zeroizes its keys.
@@ -49,6 +52,33 @@ pub fn winfsp_available() -> bool {
 }
 
 pub fn mount(vault: Vault, mount_point: &str) -> Result<MountedVault, MountError> {
+    mount_first(vault, &[mount_point])
+}
+
+/// Mounts `vault` at `preferred` if that drive letter is free, or else at the
+/// highest free one. A letter can be taken between looking and mounting, for
+/// example by another vault unlocked at the same moment: then the next free
+/// letter is tried.
+pub fn mount_on_free_letter(
+    vault: Vault,
+    preferred: Option<&str>,
+) -> Result<MountedVault, MountError> {
+    let free = free_drive_letters();
+    let first = preferred.and_then(|p| free.iter().find(|f| f.eq_ignore_ascii_case(p)));
+    let letters: Vec<&str> = first
+        .into_iter()
+        .chain(free.iter().filter(|f| Some(*f) != first))
+        .map(String::as_str)
+        .take(LETTERS_TRIED)
+        .collect();
+    if letters.is_empty() {
+        return Err(MountError::Failed("there is no free drive letter".into()));
+    }
+    mount_first(vault, &letters)
+}
+
+/// Mounts `vault` at the first of `mount_points` that works.
+pub fn mount_first(vault: Vault, mount_points: &[&str]) -> Result<MountedVault, MountError> {
     winfsp::winfsp_init().map_err(|_| MountError::WinFspMissing)?;
     let failed = |what: &str, e: &dyn fmt::Debug| MountError::Failed(format!("{what}: {e:?}"));
 
@@ -86,9 +116,24 @@ pub fn mount(vault: Vault, mount_point: &str) -> Result<MountedVault, MountError
     // Fine-grained guard: operations run concurrently; VaultFs locks internally.
     let mut host: FileSystemHost<fs::VaultFs, FineGuard> =
         FileSystemHost::new(params, context).map_err(|e| failed("create", &e))?;
-    host.mount(mount_point)
-        .map_err(|e| failed(&format!("mount at {mount_point}"), &e))?;
-    host.start().map_err(|e| failed("start", &e))?;
+    let mut last = MountError::Failed("no drive letter to mount at".into());
+    let mut mounted = None;
+    for &mount_point in mount_points {
+        match host.mount(mount_point) {
+            Ok(()) => {
+                mounted = Some(mount_point);
+                break;
+            }
+            Err(e) => last = failed(&format!("mount at {mount_point}"), &e),
+        }
+    }
+    let Some(mount_point) = mounted else {
+        return Err(last);
+    };
+    if let Err(e) = host.start() {
+        host.unmount();
+        return Err(failed("start", &e));
+    }
     Ok(MountedVault {
         host,
         mount_point: mount_point.to_string(),

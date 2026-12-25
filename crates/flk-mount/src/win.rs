@@ -89,12 +89,18 @@ pub(crate) fn disk_space(path: &Path) -> (u64, u64) {
 
 /// The highest unused drive letter from Z: down to D:, like `"V:"`.
 pub fn free_drive_letter() -> Option<String> {
+    free_drive_letters().into_iter().next()
+}
+
+/// The unused drive letters from Z: down to D:.
+pub fn free_drive_letters() -> Vec<String> {
     // SAFETY: no arguments; returns a bitmask of drives in use.
     let used = unsafe { GetLogicalDrives() };
     (b'D'..=b'Z')
         .rev()
-        .find(|letter| used & (1 << (letter - b'A')) == 0)
+        .filter(|letter| used & (1 << (letter - b'A')) == 0)
         .map(|letter| format!("{}:", letter as char))
+        .collect()
 }
 
 /// Windows FILETIME: 100 ns intervals since 1601-01-01.

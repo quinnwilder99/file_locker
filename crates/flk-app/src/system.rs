@@ -6,7 +6,6 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
-use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
@@ -183,19 +182,6 @@ unsafe fn put_on_clipboard(format: u32, bytes: &[u8]) -> bool {
 pub fn caps_lock_on() -> bool {
     // SAFETY: plain key-state query.
     unsafe { GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0 }
-}
-
-/// True if no drive uses `letter` (like `"V:"`).
-pub fn drive_letter_free(letter: &str) -> bool {
-    let Some(c) = letter.chars().next().map(|c| c.to_ascii_uppercase()) else {
-        return false;
-    };
-    if !c.is_ascii_uppercase() {
-        return false;
-    }
-    // SAFETY: no arguments.
-    let used = unsafe { GetLogicalDrives() };
-    used & (1 << (c as u32 - 'A' as u32)) == 0
 }
 
 /// Keeps the first instance's mutex for the life of the process. Returns

@@ -291,6 +291,27 @@ Wait-Until { (Texts $main) -match 'backup still has the old keys' } "outdated ba
 $after = Get-ChildItem "$vaults\Second Vault\d" -Recurse -File | ForEach-Object { $_.Name }
 if ($after.Count -ne $before.Count -or ($after | Where-Object { $before -contains $_ })) { throw "old files are left" }
 
+Step "test the recovery key"
+Open-Menu
+Click $main "Test recovery key…"
+$tk = Get-Win "Test recovery key"
+Wait-Until { (Texts $tk) -match 'was not tested yet' } "not tested yet"
+$e = Get-Edits $tk
+Set-Text $e[0] $first
+Click $tk "Test"
+Wait-Until { (Texts $tk) -match 'only the newest recovery key works' } "replaced key refused"
+Set-Text $e[0] ($second.Substring(0, 60))
+Send-Key $tk "Enter"
+Wait-Until { (Texts $tk) -match 'not a valid recovery key' } "half a key refused"
+Set-Text $e[0] ($second.ToLower().Replace("-", " "))
+Click $tk "Test"
+Wait-Until { (Texts $tk) -match 'This recovery key works' } "recovery key works"
+Wait-Until { (Texts $tk) -match 'last worked on' } "date of the test shown"
+if ($e[0].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -ne "") { throw "the key stays on the screen" }
+& $shot -ProcessId $script:AppPid -Title "Test recovery key" -Out (Join-Path $S "21b-test-key.png") | Out-Null
+Click $tk "Close"
+$main.SetFocus(); Start-Sleep -Milliseconds 500
+
 Step "the vault opens with the new password only, and its file is there"
 $unlock = New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, "Unlock")
 $main.FindAll($TS::Descendants, $unlock)[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()

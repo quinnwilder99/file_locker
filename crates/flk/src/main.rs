@@ -105,6 +105,8 @@ enum Command {
     Passwd { vault: PathBuf },
     /// Open the vault with its recovery key and set a new password.
     Recover { vault: PathBuf },
+    /// Check that a recovery key opens the vault, without changing anything.
+    TestRecoveryKey { vault: PathBuf },
     /// Make a new recovery key; the old one stops working. If someone else may
     /// know the old one, use replace-keys.
     NewRecoveryKey { vault: PathBuf },
@@ -315,6 +317,21 @@ fn run(cli: Cli) -> Result<()> {
             println!("New password set. Your recovery key is unchanged.");
             Ok(())
         }
+        Command::TestRecoveryKey { vault: path } => {
+            let text = input.secret("Recovery key: ")?;
+            let recovery = RecoveryKey::parse(&text)?;
+            match Vault::check_recovery_key(&path, &recovery) {
+                Ok(()) => {
+                    println!("This recovery key opens {}.", path.display());
+                    Ok(())
+                }
+                Err(vault_core::Error::WrongRecoveryKey) => bail!(
+                    "this recovery key does not open {}. Only the newest recovery key works.",
+                    path.display()
+                ),
+                Err(e) => Err(e.into()),
+            }
+        }
     }
 }
 
@@ -358,12 +375,15 @@ fn mount(
     backup: bool,
     input: &SecretInput,
 ) -> Result<()> {
-    let drive = match drive {
-        Some(d) => format!("{}:", d.trim_end_matches([':', '\\', '/']).to_uppercase()),
-        None => flk_mount::free_drive_letter().context("no free drive letter")?,
-    };
     let vault = open(path, input, backup)?;
-    let mounted = flk_mount::mount(vault, &drive)?;
+    let mounted = match drive {
+        Some(d) => {
+            let drive = format!("{}:", d.trim_end_matches([':', '\\', '/']).to_uppercase());
+            flk_mount::mount(vault, &drive)?
+        }
+        None => flk_mount::mount_on_free_letter(vault, None)?,
+    };
+    let drive = mounted.mount_point().to_string();
     let how = if backup { " (read-only)" } else { "" };
     println!("Unlocked at {drive}\\{how}  Press Ctrl+C to lock.");
     if show {

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use vault_core::{BackupReport, CheckReport, KeysReplaced, Problem, RecoveryKey, Vault};
@@ -37,6 +37,7 @@ pub struct Ui {
     care: CareDialog,
     keys: KeysDialog,
     restore: RestoreDialog,
+    test_key: TestKeyDialog,
     restore_rows: Rc<VecModel<RestoreRow>>,
     /// The vault list shown in the main window, updated row by row so that
     /// buttons are not recreated (and clicks not lost) on every refresh.
@@ -61,6 +62,8 @@ struct State {
     restore_path: Option<PathBuf>,
     /// The folder each row of the restore window opens.
     restore_folders: Vec<PathBuf>,
+    /// The vault whose recovery key is being tested.
+    test_key_path: Option<PathBuf>,
     keys_cancel: Arc<AtomicBool>,
     /// The new recovery key, until the user has saved it.
     keys_text: Zeroizing<String>,
@@ -130,6 +133,7 @@ pub fn init(app: Arc<App>) -> Result<(), slint::PlatformError> {
         care: CareDialog::new()?,
         keys: KeysDialog::new()?,
         restore: RestoreDialog::new()?,
+        test_key: TestKeyDialog::new()?,
         restore_rows: Rc::new(VecModel::default()),
         rows: Rc::new(VecModel::default()),
         state: RefCell::new(State::default()),
@@ -146,6 +150,7 @@ pub fn init(app: Arc<App>) -> Result<(), slint::PlatformError> {
     wire_care(&ui);
     wire_keys(&ui);
     wire_restore(&ui);
+    wire_test_key(&ui);
     refresh_now(&ui);
     UI.with(|u| *u.borrow_mut() = Some(ui));
     Ok(())
@@ -253,6 +258,7 @@ fn quit() {
             ui.care.window(),
             ui.keys.window(),
             ui.restore.window(),
+            ui.test_key.window(),
         ] {
             let _ = window.hide();
         }
@@ -261,6 +267,89 @@ fn quit() {
 }
 
 // ---------------------------------------------------------------- main window
+
+// ---------------------------------------------------------------- test recovery key
+
+fn open_test_key(ui: &Rc<Ui>, path: PathBuf) {
+    let d = &ui.test_key;
+    if d.get_busy() {
+        present(ui, "test_key", d.window());
+        return;
+    }
+    let name = ui.app.entry(&path).map(|e| e.name).unwrap_or_default();
+    d.set_vault_name(name.into());
+    d.set_key("".into());
+    d.set_message("".into());
+    d.set_tested(tested_note(ui, &path).into());
+    ui.state.borrow_mut().test_key_path = Some(path);
+    present(ui, "test_key", d.window());
+    d.invoke_focus_first();
+}
+
+fn tested_note(ui: &Ui, path: &Path) -> String {
+    match ui.app.recovery_tested(path) {
+        Some(secs) => format!(
+            "This vault's recovery key last worked on {}.",
+            system::local_time(UNIX_EPOCH + Duration::from_secs(secs))
+        ),
+        None => "This vault's recovery key was not tested yet.".into(),
+    }
+}
+
+fn wire_test_key(ui: &Rc<Ui>) {
+    let d = &ui.test_key;
+    d.on_test(|text| {
+        with_ui(|ui| {
+            let d = &ui.test_key;
+            let Some(path) = ui.state.borrow().test_key_path.clone() else {
+                return;
+            };
+            let text = Zeroizing::new(text.to_string());
+            if text.trim().is_empty() {
+                d.set_message("Type in the recovery key first.".into());
+                d.set_message_is_error(true);
+                return;
+            }
+            d.set_busy(true);
+            d.set_message("".into());
+            let app = ui.app.clone();
+            spawn(move || {
+                let result = app.test_recovery_key(&path, &text);
+                post(move |ui| {
+                    let d = &ui.test_key;
+                    d.set_busy(false);
+                    match result {
+                        Ok(()) => {
+                            // Not left on the screen once it served.
+                            d.set_key("".into());
+                            d.set_message("This recovery key works. Keep it where it is, safe and away from the vault.".into());
+                            d.set_message_is_error(false);
+                        }
+                        Err(e) => {
+                            d.set_message(e.into());
+                            d.set_message_is_error(true);
+                        }
+                    }
+                    d.set_tested(tested_note(ui, &path).into());
+                });
+            });
+        });
+    });
+    d.on_dismiss(|| {
+        with_ui(|ui| close_test_key(ui));
+    });
+    d.window().on_close_requested(|| {
+        with_ui(|ui| close_test_key(ui));
+        slint::CloseRequestResponse::HideWindow
+    });
+}
+
+fn close_test_key(ui: &Ui) {
+    let d = &ui.test_key;
+    d.set_key("".into());
+    d.set_message("".into());
+    let _ = d.hide();
+}
 
 // ---------------------------------------------------------------- restore
 
@@ -514,6 +603,13 @@ fn wire_main(ui: &Rc<Ui>) {
         with_ui(|ui| {
             if let Some(v) = vault_at(ui, i) {
                 open_restore(ui, v.path);
+            }
+        });
+    });
+    ui.main.on_test_key(|i| {
+        with_ui(|ui| {
+            if let Some(v) = vault_at(ui, i) {
+                open_test_key(ui, v.path);
             }
         });
     });
@@ -889,6 +985,11 @@ fn finish_wizard(ui: &Rc<Ui>, unlock_now: bool) {
     d.set_page(0);
     let _ = d.hide();
     let Some((root, vault)) = created else { return };
+    status(
+        ui,
+        "To be sure that your recovery key was saved correctly, choose “Test recovery key…” in the vault’s ••• menu and type it in from where you keep it.",
+        false,
+    );
     if unlock_now {
         let app = ui.app.clone();
         let epoch = app.lock_epoch();

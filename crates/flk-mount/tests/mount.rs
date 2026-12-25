@@ -54,8 +54,7 @@ fn mounted_drive_behaves_like_a_disk() {
     let tmp = tempfile::tempdir().unwrap();
     let vault_dir = tmp.path().join("vault");
     let (vault, _) = Vault::create(&vault_dir, b"pw", TEST_KDF).unwrap();
-    let letter = flk_mount::free_drive_letter().expect("a free drive letter");
-    let mounted = match flk_mount::mount(vault, &letter) {
+    let mounted = match flk_mount::mount_on_free_letter(vault, None) {
         Ok(m) => m,
         Err(flk_mount::MountError::WinFspMissing) => {
             eprintln!("skipping: WinFsp is not installed");
@@ -63,6 +62,7 @@ fn mounted_drive_behaves_like_a_disk() {
         }
         Err(e) => panic!("{e}"),
     };
+    let letter = mounted.mount_point().to_string();
     let root = PathBuf::from(format!("{letter}\\"));
     let big = pseudo_random(3 * 1024 * 1024 + 4321, 42);
 
@@ -237,8 +237,7 @@ fn a_backup_mounts_read_only() {
         .collect();
 
     let backup = Vault::open_backup(&dest, b"pw").unwrap();
-    let letter = flk_mount::free_drive_letter().expect("a free drive letter");
-    let mounted = match flk_mount::mount(backup, &letter) {
+    let mounted = match flk_mount::mount_on_free_letter(backup, None) {
         Ok(m) => m,
         Err(flk_mount::MountError::WinFspMissing) => {
             eprintln!("skipping: WinFsp is not installed");
@@ -246,6 +245,7 @@ fn a_backup_mounts_read_only() {
         }
         Err(e) => panic!("{e:?}"),
     };
+    let letter = mounted.mount_point().to_string();
     let drive = PathBuf::from(format!("{letter}\\"));
     let a = drive.join("Docs").join("a.txt");
     assert_eq!(fs::read(&a).unwrap(), b"kept");
@@ -281,4 +281,46 @@ fn a_backup_mounts_read_only() {
         .map(|p| (p.clone(), fs::read(&p).unwrap()))
         .collect();
     assert!(before == after, "the backup changed");
+}
+
+/// A drive letter can be taken between looking and mounting, as when two
+/// vaults are unlocked at the same moment: the next free one is used.
+#[test]
+fn a_taken_drive_letter_is_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let make = |name: &str, text: &[u8]| {
+        let (vault, _) = Vault::create(&tmp.path().join(name), b"pw", TEST_KDF).unwrap();
+        let mut file = vault.create_file("/which.txt").unwrap();
+        file.write_at(0, text).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        vault
+    };
+    let first = match flk_mount::mount_on_free_letter(make("a", b"first"), None) {
+        Ok(m) => m,
+        Err(flk_mount::MountError::WinFspMissing) => {
+            eprintln!("skipping: WinFsp is not installed");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let taken = first.mount_point().to_string();
+    // Told to use the taken letter first, as after a race. (Other tests may
+    // take letters meanwhile, so more than one free letter follows.)
+    let free = flk_mount::free_drive_letters();
+    let letters: Vec<&str> = [taken.as_str()]
+        .into_iter()
+        .chain(free.iter().map(String::as_str))
+        .collect();
+    let second = flk_mount::mount_first(make("b", b"second"), &letters).unwrap();
+    assert_ne!(second.mount_point(), taken);
+    // A remembered letter that is in use now is passed over.
+    let third = flk_mount::mount_on_free_letter(make("c", b"third"), Some(&taken)).unwrap();
+    assert!(third.mount_point() != taken && third.mount_point() != second.mount_point());
+
+    for (mounted, text) in [(&first, "first"), (&second, "second"), (&third, "third")] {
+        let path = format!("{}\\which.txt", mounted.mount_point());
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+    assert!(flk_mount::mount_first(make("d", b"fourth"), &[&taken]).is_err());
 }

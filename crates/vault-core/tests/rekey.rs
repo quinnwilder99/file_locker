@@ -583,3 +583,33 @@ fn another_vaults_backup_is_still_refused() {
     let refused = s.vault.back_up(&dest, &mut |_| true);
     assert!(matches!(refused, Err(Error::NotAllowed(_))));
 }
+
+#[test]
+fn testing_the_recovery_key_changes_nothing() {
+    let mut s = setup();
+    let root = s.root();
+    let before = on_disk(&root);
+    Vault::check_recovery_key(&root, &s.recovery).unwrap();
+    let (other, other_key) = Vault::create(&s.tmp.path().join("other"), b"pw", TEST_KDF).unwrap();
+    drop(other);
+    assert!(matches!(
+        Vault::check_recovery_key(&root, &other_key),
+        Err(Error::WrongRecoveryKey)
+    ));
+    assert_eq!(on_disk(&root), before);
+
+    // A damaged vault.json: the spare copy answers, and nothing is repaired.
+    let config = fs::read(root.join("vault.json")).unwrap();
+    fs::write(root.join("vault.json"), b"damaged").unwrap();
+    Vault::check_recovery_key(&root, &s.recovery).unwrap();
+    assert_eq!(fs::read(root.join("vault.json")).unwrap(), b"damaged");
+    fs::write(root.join("vault.json"), config).unwrap();
+
+    // Replaced keys: only the newest works.
+    let new = s.vault.replace_recovery_key().unwrap();
+    assert!(Vault::check_recovery_key(&root, &s.recovery).is_err());
+    Vault::check_recovery_key(&root, &new).unwrap();
+    let newest = s.replace().recovery.unwrap();
+    assert!(Vault::check_recovery_key(&root, &new).is_err());
+    Vault::check_recovery_key(&root, &newest).unwrap();
+}

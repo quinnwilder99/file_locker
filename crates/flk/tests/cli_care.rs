@@ -64,11 +64,27 @@ fn replacing_keys() {
     let first = recovery_key(&flk(dir, &["create", "v"]).1);
     assert!(flk(dir, &["import", "v", "a.txt"]).0);
     let recover = |key: &str| flk_with(dir, &["recover", "v"], &format!("{key}\n{PASSWORD}\n")).0;
+    let test = |key: &str| flk_with(dir, &["test-recovery-key", "v"], &format!("{key}\n"));
+
+    let config = fs::read(dir.join("v/vault.json")).unwrap();
+    let (ok, text) = test(&first.to_lowercase().replace('-', " "));
+    assert!(ok && text.contains("This recovery key opens"), "{text}");
+    let last = if first.ends_with('0') { '1' } else { '0' };
+    let typo = format!("{}{last}", &first[..first.len() - 1]);
+    let (ok, text) = test(&typo);
+    assert!(!ok && text.contains("recovery key"), "{text}");
+    assert_eq!(fs::read(dir.join("v/vault.json")).unwrap(), config);
 
     let (ok, text) = flk(dir, &["new-recovery-key", "v"]);
     assert!(ok, "{text}");
     let second = recovery_key(&text);
     assert!(!recover(&first) && recover(&second));
+    let (ok, text) = test(&first);
+    assert!(
+        !ok && text.contains("Only the newest recovery key works"),
+        "{text}"
+    );
+    assert!(test(&second).0);
 
     let input = format!("{PASSWORD}\nanother password\n");
     let (ok, text) = flk_with(dir, &["replace-keys", "v"], &input);

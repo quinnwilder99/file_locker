@@ -181,6 +181,7 @@ impl App {
             backup: None,
             backed_up: None,
             backup_has_old_keys: false,
+            recovery_tested: None,
         };
         self.update_settings(|s| s.vaults.push(entry.clone()))?;
         self.changed();
@@ -310,27 +311,13 @@ impl App {
             Error::NotAVault(_) => format!("No backup was found in “{}”.", folder.display()),
             e => friendly(&e),
         })?;
-        // A letter that looked free may be taken in the meantime: try another.
-        let mut backup = Some(backup);
-        let mut last = String::new();
-        let mut mounted = None;
-        for _ in 0..3 {
-            let drive = flk_mount::free_drive_letter().ok_or("There is no free drive letter.")?;
-            let vault = match backup.take() {
-                Some(vault) => vault,
-                None => Vault::open_backup(folder, password).map_err(|e| friendly(&e))?,
-            };
-            match flk_mount::mount(vault, &drive) {
-                Ok(mount) => {
-                    mounted = Some((mount, drive));
-                    break;
-                }
-                Err(MountError::WinFspMissing) => return Err(WINFSP_MISSING.into()),
-                Err(MountError::Failed(why)) => last = why,
+        let mount = flk_mount::mount_on_free_letter(backup, None).map_err(|e| match e {
+            MountError::WinFspMissing => WINFSP_MISSING.to_string(),
+            MountError::Failed(why) => {
+                format!("The backup could not be opened as a drive ({why}).")
             }
-        }
-        let (mount, drive) = mounted
-            .ok_or_else(|| format!("The backup could not be opened as a drive ({last})."))?;
+        })?;
+        let drive = mount.mount_point().to_string();
         let name = self.entry(path).map_or_else(|| "Vault".into(), |e| e.name);
         {
             let mut unlocked = self.unlocked.lock().unwrap();
@@ -380,20 +367,19 @@ impl App {
             Some(entry) => entry,
             None => self.add_vault(path)?,
         };
-        let drive = entry
-            .drive
-            .clone()
-            .filter(|d| crate::system::drive_letter_free(d))
-            .or_else(flk_mount::free_drive_letter)
-            .ok_or("There is no free drive letter for the vault.")?;
         let keys_in_doubt = vault.keys_in_doubt();
         if keys_in_doubt {
             log::warn!("the two copies of vault.json differ in {}", path.display());
         }
-        let mount = flk_mount::mount(vault, &drive).map_err(|e| match e {
-            MountError::WinFspMissing => WINFSP_MISSING.to_string(),
-            MountError::Failed(why) => format!("The vault could not be opened as a drive ({why})."),
-        })?;
+        let mount = flk_mount::mount_on_free_letter(vault, entry.drive.as_deref()).map_err(
+            |e| match e {
+                MountError::WinFspMissing => WINFSP_MISSING.to_string(),
+                MountError::Failed(why) => {
+                    format!("The vault could not be opened as a drive ({why}).")
+                }
+            },
+        )?;
+        let drive = mount.mount_point().to_string();
         {
             // `lock_all` raises the epoch before it takes this lock, so it
             // either is seen here or finds the vault in the map.
@@ -652,6 +638,7 @@ impl App {
             vault.replace_recovery_key().map_err(|e| friendly(&e))
         })?;
         log::info!("replaced the recovery key of {}", path.display());
+        self.set_recovery_tested(path, None);
         Ok(key)
     }
 
@@ -688,6 +675,7 @@ impl App {
             if let Err(e) = self.update_settings(|s| {
                 if let Some(e) = s.vaults.iter_mut().find(|e| key(&e.path) == k) {
                     e.backup_has_old_keys = e.backed_up.is_some();
+                    e.recovery_tested = None;
                 }
             }) {
                 log::warn!("{e}");
@@ -727,9 +715,58 @@ impl App {
         let mut vault = Vault::unlock_with_recovery_key(path, &key).map_err(|e| friendly(&e))?;
         vault.change_password(new).map_err(|e| friendly(&e))?;
         log::info!("reset password of {} with its recovery key", path.display());
+        self.set_recovery_tested(path, Some(now()));
         Ok(vault)
     }
+
+    /// Checks that a recovery key opens a vault, locked or not, without
+    /// changing anything in it, and remembers when it did.
+    pub fn test_recovery_key(&self, path: &Path, recovery_key: &str) -> Result<(), String> {
+        let key = RecoveryKey::parse(recovery_key).map_err(|e| friendly(&e))?;
+        let result = self
+            .while_busy(path, || Vault::check_recovery_key(path, &key))
+            .ok_or_else(|| {
+                String::from("File Locker is still working on this vault. Try again in a moment.")
+            })?;
+        match result {
+            Ok(()) => {
+                log::info!("tested the recovery key of {}: it works", path.display());
+                self.set_recovery_tested(path, Some(now()));
+                Ok(())
+            }
+            Err(Error::WrongRecoveryKey) => {
+                log::info!(
+                    "tested a recovery key that does not open {}",
+                    path.display()
+                );
+                Err(WRONG_RECOVERY_KEY.into())
+            }
+            Err(e) => Err(friendly(&e)),
+        }
+    }
+
+    /// When the recovery key of a vault last proved to work, if it did since
+    /// it was made.
+    pub fn recovery_tested(&self, path: &Path) -> Option<u64> {
+        let k = key(path);
+        let settings = self.settings();
+        let entry = settings.vaults.iter().find(|e| key(&e.path) == k)?;
+        entry.recovery_tested
+    }
+
+    fn set_recovery_tested(&self, path: &Path, when: Option<u64>) {
+        let k = key(path);
+        if let Err(e) = self.update_settings(|s| {
+            if let Some(e) = s.vaults.iter_mut().find(|e| key(&e.path) == k) {
+                e.recovery_tested = when;
+            }
+        }) {
+            log::warn!("{e}");
+        }
+    }
 }
+
+const WRONG_RECOVERY_KEY: &str = "This is not the recovery key of this vault. Check that it is the one saved for this vault: after “Replace keys…”, only the newest recovery key works.";
 
 pub const WINFSP_MISSING: &str =
     "WinFsp, which File Locker needs to open vaults as drives, is not installed. Reinstall File Locker to add it.";
@@ -1049,6 +1086,35 @@ mod tests {
             .back_up(&root, b"some password", &taken, &mut |_| true)
             .unwrap_err()
             .contains("not a backup"));
+    }
+
+    #[test]
+    fn testing_the_recovery_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let (root, vault, first) = app.create_vault(tmp.path(), "V", b"some password").unwrap();
+        drop(vault);
+        assert_eq!(app.recovery_tested(&root), None);
+        let config = fs::read(root.join("vault.json")).unwrap();
+
+        let typed = first.to_display_string().to_lowercase();
+        app.test_recovery_key(&root, &typed).unwrap();
+        assert!(app.recovery_tested(&root).is_some());
+        assert_eq!(fs::read(root.join("vault.json")).unwrap(), config);
+        let typo = app.test_recovery_key(&root, &typed[..typed.len() - 1]);
+        assert!(typo.unwrap_err().contains("not a valid recovery key"));
+
+        // A new key must be tested anew; the old one no longer counts.
+        let second = app.replace_recovery_key(&root, b"some password").unwrap();
+        assert_eq!(app.recovery_tested(&root), None);
+        let old = app.test_recovery_key(&root, &typed).unwrap_err();
+        assert!(old.contains("only the newest recovery key works"), "{old}");
+        assert_eq!(app.recovery_tested(&root), None);
+
+        // Resetting the password with it shows that it works too.
+        app.recover(&root, &second.to_display_string(), b"other password")
+            .unwrap();
+        assert!(app.recovery_tested(&root).is_some());
     }
 
     #[test]
