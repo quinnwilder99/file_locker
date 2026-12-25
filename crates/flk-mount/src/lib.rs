@@ -7,6 +7,7 @@ mod fs;
 mod win;
 
 use std::fmt;
+use std::sync::Mutex;
 
 use vault_core::Vault;
 use winfsp::host::{FileSystemHost, FineGuard, VolumeParams};
@@ -63,22 +64,36 @@ pub fn mount_on_free_letter(
     vault: Vault,
     preferred: Option<&str>,
 ) -> Result<MountedVault, MountError> {
-    let free = free_drive_letters();
-    let first = preferred.and_then(|p| free.iter().find(|f| f.eq_ignore_ascii_case(p)));
-    let letters: Vec<&str> = first
-        .into_iter()
-        .chain(free.iter().filter(|f| Some(*f) != first))
-        .map(String::as_str)
-        .take(LETTERS_TRIED)
-        .collect();
-    if letters.is_empty() {
-        return Err(MountError::Failed("there is no free drive letter".into()));
-    }
-    mount_first(vault, &letters)
+    let preferred = preferred.map(str::to_string);
+    mount_with(vault, move || {
+        let free = free_drive_letters();
+        let first =
+            preferred.and_then(|p| free.iter().find(|f| f.eq_ignore_ascii_case(&p)).cloned());
+        first
+            .clone()
+            .into_iter()
+            .chain(free.into_iter().filter(|f| Some(f) != first.as_ref()))
+            .take(LETTERS_TRIED)
+            .collect()
+    })
 }
 
 /// Mounts `vault` at the first of `mount_points` that works.
 pub fn mount_first(vault: Vault, mount_points: &[&str]) -> Result<MountedVault, MountError> {
+    let letters: Vec<String> = mount_points.iter().map(|m| m.to_string()).collect();
+    mount_with(vault, move || letters)
+}
+
+/// Only one mount at a time in this process looks for a free letter and
+/// takes it, so that two vaults unlocked at once do not pick the same ones.
+static CHOOSING_LETTER: Mutex<()> = Mutex::new(());
+
+/// Mounts `vault` at the first of the letters `choose` gives that works.
+/// `choose` runs when no other mount of this process is choosing.
+fn mount_with(
+    vault: Vault,
+    choose: impl FnOnce() -> Vec<String>,
+) -> Result<MountedVault, MountError> {
     winfsp::winfsp_init().map_err(|_| MountError::WinFspMissing)?;
     let failed = |what: &str, e: &dyn fmt::Debug| MountError::Failed(format!("{what}: {e:?}"));
 
@@ -116,15 +131,18 @@ pub fn mount_first(vault: Vault, mount_points: &[&str]) -> Result<MountedVault, 
     // Fine-grained guard: operations run concurrently; VaultFs locks internally.
     let mut host: FileSystemHost<fs::VaultFs, FineGuard> =
         FileSystemHost::new(params, context).map_err(|e| failed("create", &e))?;
-    let mut last = MountError::Failed("no drive letter to mount at".into());
+    let mut last = MountError::Failed("there is no free drive letter".into());
     let mut mounted = None;
-    for &mount_point in mount_points {
-        match host.mount(mount_point) {
-            Ok(()) => {
-                mounted = Some(mount_point);
-                break;
+    {
+        let _choosing = CHOOSING_LETTER.lock().unwrap_or_else(|e| e.into_inner());
+        for mount_point in choose() {
+            match host.mount(mount_point.as_str()) {
+                Ok(()) => {
+                    mounted = Some(mount_point);
+                    break;
+                }
+                Err(e) => last = failed(&format!("mount at {mount_point}"), &e),
             }
-            Err(e) => last = failed(&format!("mount at {mount_point}"), &e),
         }
     }
     let Some(mount_point) = mounted else {
@@ -136,7 +154,7 @@ pub fn mount_first(vault: Vault, mount_points: &[&str]) -> Result<MountedVault, 
     }
     Ok(MountedVault {
         host,
-        mount_point: mount_point.to_string(),
+        mount_point,
         open,
     })
 }

@@ -26,8 +26,9 @@ without full BitLocker.
 - Keyloggers capturing the password.
 - Plaintext copies a user makes outside the vault, or originals that were "moved in" but remain
   recoverable on disk (see Import).
-- File count, approximate sizes and directory shape are visible to someone with the vault folder
-  (contents and names are not).
+- Someone with the vault folder sees the number of files and folders and the tree's shape, each
+  file's exact size, each name's length, file dates (kept as the encrypted files' own dates), and
+  which files change when. Contents and names are not visible.
 - Copies Windows and apps make *outside* the vault while it is mounted: Explorer's thumbnail cache,
   Recent files and jump lists, apps' own temp and autosave files, and the pagefile, all on the
   (unencrypted, on Home editions) system drive. Entries on the mounted drive are marked "not
@@ -63,7 +64,8 @@ layer presents the decrypted view.
 Trade-offs accepted:
 - ➕ No filesystem to write; the host filesystem handles allocation, journaling, crash safety.
 - ➕ Corruption is limited to one file; vaults sync well with OneDrive/Dropbox (only changed files).
-- ➖ File count, approximate sizes and tree shape are visible (listed in the threat model).
+- ➖ File count, exact sizes, name lengths, dates and tree shape are visible (listed in the threat
+  model).
 
 ## Vault layout
 
@@ -99,7 +101,7 @@ refused, and deleting it removes only the false entry (see Damaged and hostile v
 
 | Purpose | Choice | Notes |
 |---|---|---|
-| Password → key | **Argon2id**, default m = 256 MiB, t = 3, p = 4, 16-byte random salt | Params stored in `vault.json`. At creation, `t` is raised until one derivation takes ~1 s on that machine (capped at 32, never below the default). |
+| Password → key | **Argon2id**, default m = 256 MiB, t = 3, p = 4, 16-byte random salt | Params stored in `vault.json`. At creation and on each password change, `t` is raised until one derivation takes ~1 s on that machine, lanes computed in parallel (capped at 32, never lowered). |
 | Master key | 64 random bytes from the OS CSPRNG | HKDF-SHA-256 derives three subkeys: content (wraps per-file keys), names (AES-SIV) and directory hashing (HMAC-SHA-256 for storage paths). |
 | Key slots | Master key wrapped with AES-256-GCM under each slot's key | Slot 1: password. Slot 2: recovery key. Changing the password rewraps only slot 1, no re-encryption. |
 | Recovery key | 32 random bytes, shown once as 52 Crockford-base32 chars + 4-char checksum, in 14 groups of 4 | Replaces "password recovery". Nothing in the vault can reveal the password. The checksum reports typos as typos instead of "wrong key". |
@@ -113,8 +115,13 @@ Rules:
   locked with `VirtualLock` and zeroized before being freed. The crypto crates' own `zeroize`
   features are on, so AES/GHASH/CMAC key schedules and Argon2 working memory are wiped too.
   Short-lived copies (the unwrapped key buffer, typed passwords) are wiped but not page-locked.
+  Not page-locked either: the expanded key schedules inside cipher objects, which for an open file
+  live as long as it is open (see [CRYPTO.md](CRYPTO.md) §8).
 - Header and `vault.json` parsing must reject anything unexpected (see Damaged and hostile vaults).
 - No custom crypto primitives; use vetted libraries only.
+
+The exact formats, for a reviewer, are in [CRYPTO.md](CRYPTO.md), checked by an independent
+decryptor in plain Python (`scripts/crypto-check/decrypt_vault.py`).
 
 ## User experience
 
@@ -487,4 +494,5 @@ names its seed.
    (2026-12-21); replacing the master key and recovery key ✅ (2026-12-21); tests with damaged and hostile
    vaults ✅ (2026-12-21); earlier versions in backups and read-only restore ✅ (2026-12-24); testing the recovery key ✅
    (2026-12-24); still to
-   do: external review of the crypto design before any 1.0, and real power-cut and pulled-USB tests.
+   do: external review of the crypto design before any 1.0 (specification and self-review ✅
+   2026-12-24, see CRYPTO.md), and real power-cut and pulled-USB tests (tool ready).

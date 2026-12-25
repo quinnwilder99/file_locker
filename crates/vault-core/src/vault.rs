@@ -308,14 +308,19 @@ impl Vault {
     /// Unlocking with the password proves that the settings that make it slow
     /// to guess are genuine; the recovery key does not. Someone may have made
     /// them weak so that the user resets the password, to then guess it.
+    ///
+    /// The passes are then raised to what this PC manages in
+    /// [`KdfParams::TARGET`], never lowered: a vault made on a slower PC, or by
+    /// an earlier version, gets stronger protection with the new password.
     fn kdf_for_new_password(&self) -> KdfParams {
         let (kdf, least) = (self.config.kdf, KdfParams::DEFAULT);
         let strong = kdf.memory_kib >= least.memory_kib && kdf.iterations >= least.iterations;
-        if self.kdf_is_genuine || strong && kdf.validate().is_ok() {
+        let kdf = if self.kdf_is_genuine || strong && kdf.validate().is_ok() {
             kdf
         } else {
             least
-        }
+        };
+        kdf.calibrate(KdfParams::TARGET).unwrap_or(kdf)
     }
 
     pub fn root(&self) -> &Path {

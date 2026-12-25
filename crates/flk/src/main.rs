@@ -3,7 +3,6 @@
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -12,7 +11,6 @@ use zeroize::Zeroizing;
 
 const MIN_PASSWORD_CHARS: usize = 8;
 /// How long unlocking should take on the machine that creates the vault.
-const KDF_TARGET: Duration = Duration::from_secs(1);
 
 #[derive(Parser)]
 #[command(
@@ -338,7 +336,7 @@ fn run(cli: Cli) -> Result<()> {
 fn create(path: &Path, input: &SecretInput) -> Result<()> {
     let password = input.new_password()?;
     eprintln!("Tuning password protection for this PC...");
-    let kdf = KdfParams::DEFAULT.calibrate(KDF_TARGET)?;
+    let kdf = KdfParams::DEFAULT.calibrate(KdfParams::TARGET)?;
     eprintln!("Creating vault...");
     let (_, recovery) = Vault::create(path, password.as_bytes(), kdf)
         .with_context(|| format!("creating {}", path.display()))?;

@@ -40,8 +40,15 @@ impl KdfParams {
         parallelism: 4,
     };
 
+    /// How long one password derivation should take on the PC that sets the
+    /// password: long enough to make guessing slow, short enough to unlock.
+    pub const TARGET: Duration = Duration::from_secs(1);
+
     /// Returns `self` with `iterations` raised so that one derivation takes
     /// about `target` on this machine. Never weaker than `self`.
+    ///
+    /// The lanes are computed in parallel, as an attacker's hardware would,
+    /// so a PC with more cores affords more passes in the same time.
     pub fn calibrate(self, target: Duration) -> Result<KdfParams> {
         self.validate()?;
         let mut salt = [0u8; SALT_LEN];
@@ -51,10 +58,8 @@ impl KdfParams {
         let elapsed = start.elapsed().as_secs_f64().max(0.001);
         // Argon2 time grows linearly with passes. `as` saturates on overflow.
         let scaled = (f64::from(self.iterations) * target.as_secs_f64() / elapsed).round() as u32;
-        let iterations = scaled.clamp(
-            self.iterations,
-            MAX_CALIBRATED_ITERATIONS.max(self.iterations),
-        );
+        let most = MAX_CALIBRATED_ITERATIONS.min((MAX_WORK / u64::from(self.memory_kib)) as u32);
+        let iterations = scaled.clamp(self.iterations, most.max(self.iterations));
         Ok(KdfParams { iterations, ..self })
     }
 

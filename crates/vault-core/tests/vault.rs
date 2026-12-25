@@ -121,6 +121,15 @@ fn passwords_and_recovery() {
 
     let mut vault = Vault::unlock(&vault_dir, b"first password").unwrap();
     vault.change_password(b"second password").unwrap();
+    // A new password gets the passes this PC manages in the target time:
+    // with 64 KiB of memory, far more than the one the vault was made with.
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(vault_dir.join("vault.json")).unwrap()).unwrap();
+    assert!(
+        config["kdf"]["iterations"].as_u64().unwrap() > 1,
+        "{config}"
+    );
+    assert_eq!(config["kdf"]["memory_kib"], 64);
     assert!(matches!(
         Vault::unlock(&vault_dir, b"first password"),
         Err(Error::WrongPassword)

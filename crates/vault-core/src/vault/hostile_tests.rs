@@ -117,10 +117,15 @@ fn weakened_password_protection_does_not_outlive_a_reset() {
         assert!(Vault::unlock(tmp.path(), PASSWORD).is_err());
         let mut vault = Vault::unlock_with_recovery_key(tmp.path(), &recovery).unwrap();
         vault.change_password(b"new").unwrap();
-        assert_eq!(vault.config.kdf, KdfParams::DEFAULT);
+        let at_least_default = |kdf: KdfParams| {
+            let d = KdfParams::DEFAULT;
+            (kdf.memory_kib, kdf.parallelism) == (d.memory_kib, d.parallelism)
+                && kdf.iterations >= d.iterations
+        };
+        assert!(at_least_default(vault.config.kdf), "{:?}", vault.config.kdf);
         drop(vault);
         let vault = Vault::unlock(tmp.path(), b"new").unwrap();
-        assert_eq!(vault.config.kdf, KdfParams::DEFAULT);
+        assert!(at_least_default(vault.config.kdf), "{:?}", vault.config.kdf);
     }
 }
 

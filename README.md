@@ -95,7 +95,9 @@ File Locker there, and double-click *Unlock vault* in it (or use *Add existingâ€
 ## What is protected
 
 - Files in a vault are encrypted with AES-256 (file contents and names). Someone with the vault
-  folder, a stolen laptop or USB stick, or another operating system sees only scrambled data.
+  folder, a stolen laptop or USB stick, or another operating system cannot read them. Changes to a
+  file are detected when it is read, except putting back an older copy of the whole file. They can
+  see how many files there are, their sizes and dates, and how long their names are.
 - Your password is never stored. Unlocking takes about a second on purpose, which makes
   guessing passwords slow.
 - Files you have saved survive a crash, a power cut or a full disk while they are being changed:
@@ -139,8 +141,8 @@ open a backup or an earlier version read-only. Run `flk --help`.
 
 ## For developers
 
-Rust workspace; see [docs/DESIGN.md](docs/DESIGN.md) for the design, file format and threat
-model.
+Rust workspace; see [docs/DESIGN.md](docs/DESIGN.md) for the design and threat model, and
+[docs/CRYPTO.md](docs/CRYPTO.md) for the cryptography, written for reviewers.
 
 ```
 crates/vault-core   vault format, keys, encryption (no Windows-specific code)

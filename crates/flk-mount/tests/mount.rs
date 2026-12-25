@@ -324,3 +324,51 @@ fn a_taken_drive_letter_is_skipped() {
     }
     assert!(flk_mount::mount_first(make("d", b"fourth"), &[&taken]).is_err());
 }
+
+/// Ten vaults unlocked at the same moment each get a drive of their own.
+/// Each used to draw up its list of free letters at the same instant, so
+/// the lists were the same and the sixth found all five it tries taken.
+#[test]
+fn vaults_mounted_at_once_each_get_their_own_drive() {
+    let tmp = tempfile::tempdir().unwrap();
+    for round in 0..3 {
+        let vaults: Vec<Vault> = (0..10)
+            .map(|i| {
+                let root = tmp.path().join(format!("{round}-{i}"));
+                let (vault, _) = Vault::create(&root, b"pw", TEST_KDF).unwrap();
+                let mut file = vault.create_file("/which.txt").unwrap();
+                file.write_at(0, i.to_string().as_bytes()).unwrap();
+                file.sync().unwrap();
+                drop(file);
+                vault
+            })
+            .collect();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(vaults.len()));
+        let threads: Vec<_> = vaults
+            .into_iter()
+            .map(|vault| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    flk_mount::mount_on_free_letter(vault, None)
+                })
+            })
+            .collect();
+        let mut mounted = Vec::new();
+        for (i, thread) in threads.into_iter().enumerate() {
+            let m = match thread.join().unwrap() {
+                Ok(m) => m,
+                Err(flk_mount::MountError::WinFspMissing) => return,
+                Err(e) => panic!("round {round}, vault {i}: {e}"),
+            };
+            let shown = fs::read_to_string(format!("{}\\which.txt", m.mount_point())).unwrap();
+            assert_eq!(
+                shown,
+                i.to_string(),
+                "round {round}: {} shows another vault",
+                m.mount_point()
+            );
+            mounted.push(m);
+        }
+    }
+}

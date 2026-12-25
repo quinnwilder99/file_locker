@@ -16,6 +16,16 @@ $msiHash = "073A70E00F77423E34BED98B86E600DEF93393BA5822204FAC57A29324DB9F7A"
 if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "([\d.]+)"') { throw "no version in Cargo.toml" }
 $version = $Matches[1]
 
+# No release with a known vulnerability in a dependency (RustSec database).
+# Needs cargo-audit: cargo install cargo-audit --locked
+if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
+    Write-Host "Checking dependencies for security advisories..."
+    cargo audit
+    if ($LASTEXITCODE -ne 0) { throw "cargo audit found a vulnerability: update the dependency first" }
+} else {
+    throw "cargo-audit is not installed: cargo install cargo-audit --locked"
+}
+
 Write-Host "Building release binaries of version $version..."
 cargo build --release -p flk-app -p flk
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }

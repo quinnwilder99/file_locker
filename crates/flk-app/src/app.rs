@@ -22,7 +22,6 @@ pub const MIN_PASSWORD_CHARS: usize = 8;
 /// After this many days without a new backup, File Locker mentions it.
 const BACKUP_DUE_DAYS: u64 = 30;
 /// How long unlocking should take on the machine that creates the vault.
-const KDF_TARGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VaultView {
@@ -534,7 +533,7 @@ impl App {
             ));
         }
         let kdf = KdfParams::DEFAULT
-            .calibrate(KDF_TARGET)
+            .calibrate(KdfParams::TARGET)
             .map_err(|e| friendly(&e))?;
         let (vault, recovery) = Vault::create(&root, password, kdf).map_err(|e| friendly(&e))?;
         log::info!("created vault {}", root.display());
